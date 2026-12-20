@@ -14,8 +14,9 @@ namespace render {
 // its target towards it coming, Lock past the helicopter towards the locked target, Remote from
 // where the helicopter was, Spectator from where the camera was, Watch round another unit.
 // Drone: from the interceptor drone a player at a door flies (G there). Bowman: through the eyes of
-// the network game's lone bowman (sim::Bowman).
-enum class ViewMode { Pilot, Gunner, External, Door, Weapon, Target, Lock, Remote, Spectator, Watch, Drone, Bowman };
+// the network game's lone bowman (sim::Bowman). Flyby: a camera drone flying round the helicopter
+// (watching a replay; render::Flyby).
+enum class ViewMode { Pilot, Gunner, External, Door, Weapon, Target, Lock, Remote, Spectator, Watch, Drone, Bowman, Flyby };
 
 struct CameraState {
   glm::vec3 eye;
@@ -111,6 +112,24 @@ private:
   int sight_ = 0;
   ViewMode before_ = ViewMode::Pilot;
   float distanceBefore_ = 32.0f;
+};
+
+// The camera drone of a replay: it flies round the helicopter by itself, slowly, nearer and
+// further, higher and lower, a little behind it as it flies (it has to catch up). Turned or
+// zoomed by hand it stays as it was put, and a few seconds later goes on by itself from there.
+class Flyby {
+public:
+  static constexpr float kIdle = 5.0f;  // s untouched before it flies by itself again
+  void reset() { started_ = false; }
+  // By hand: turned (radians, + left, + up), nearer (factor < 1) or further.
+  void turn(float yaw, float pitch);
+  void zoom(float factor);
+  CameraState step(glm::vec3 target, float dt, const world::Terrain& terrain);
+
+private:
+  bool started_ = false;
+  glm::vec3 follow_{0.0f};  // the point it flies round, catching up with the helicopter
+  float yaw_ = 2.4f, pitch_ = 0.2f, distance_ = 28.0f, idle_ = kIdle, time_ = 0.0f;
 };
 
 }  // namespace render

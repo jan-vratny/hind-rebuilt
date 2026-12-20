@@ -46,6 +46,7 @@ add_library(hind_core STATIC
   src/render/daylight.cpp
   src/net/link.cpp
   src/net/mirror.cpp
+  src/net/replay.cpp
 )
 target_include_directories(hind_core PUBLIC src ${GLM_INCLUDE_DIR})
 # The remake's own data (its missions), found from the build tree as a last resort.

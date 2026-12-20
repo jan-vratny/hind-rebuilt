@@ -68,6 +68,7 @@ public:
   }
   bool ok() const { return ok_; }
   bool done() const { return p_ == end_; }
+  size_t left() const { return size_t(end_ - p_); }
 
 private:
   bool take(size_t n) {

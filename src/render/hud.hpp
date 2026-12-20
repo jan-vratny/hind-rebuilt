@@ -43,6 +43,13 @@ struct HudData {
   bool gearDown = true, gearMoving = false, brakes = false, joystick = false;
   int timeScale = 1;  // time compression (T): shown while above 1
   std::optional<int> score;  // Quickstart Arcade's score (below zero too)
+  // Watching a replay: where it is (s) of how long, its speed, stopped, the marks on its
+  // timeline (s, net::ReplayMark), the loop marked (-1 none), what it is.
+  bool replay = false, replayPaused = false;
+  double replayTime = 0.0, replayLength = 0.0, loopFrom = -1.0, loopTo = -1.0;
+  float replaySpeed = 1.0f;
+  std::vector<std::pair<double, int>> replayMarks;
+  std::string replayTitle;
   std::string message;
   float time = 0;
   std::string weapon;          // selected weapon and rounds left, or SAFE
@@ -146,11 +153,14 @@ private:
   void polyline(std::initializer_list<glm::vec2> pts);
   // align: -1 left, 0 centre, +1 right
   void text(const std::string& s, glm::vec2 pos, float size, int align = -1);
+  // The same with each glyph pixel `unit` screen pixels (text() rounds it to a whole number).
+  void textUnit(const std::string& s, glm::vec2 pos, float unit, int align = -1);
   void drawCockpitHud(const HudData& d, int w, int h);
   void drawGunnerSight(const HudData& d, int w, int h);
   void drawExternalInfo(const HudData& d, int w, int h);
   void drawControls(const HudData& d, int w, int h);
   void drawDoorShot(const HudData& d, int w, int h);
+  void drawReplay(const HudData& d, int w, int h);
   void drawDroneView(const HudData& d, int w, int h);
   void drawTargetBox(const HudData& d, float s);
   void drawWeaponSymbols(const HudData& d, glm::vec2 centre, float s, float scaleX, float labelY);

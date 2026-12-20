@@ -2,6 +2,7 @@
 #include <fstream>
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -22,6 +23,7 @@
 #include "gamedata/zone.hpp"
 #include "net/link.hpp"
 #include "net/mirror.hpp"
+#include "net/replay.hpp"
 #include "platform/door_gun.hpp"
 #include "render/daylight.hpp"
 #include "sim/mission.hpp"
@@ -2433,6 +2435,75 @@ int main(int argc, char** argv) {
     check(again.bytes.size() + 40 * t1.list.size() <= wr.bytes.size(), "network: unchanged units are not sent again (bytes)", double(again.bytes.size()));
     net::Reader cut(wr.bytes.data(), wr.bytes.size() / 2);
     check(!net::Mirror::read(cut, gen, b, fb, eb), "network: a cut snapshot is refused", 0);
+
+    {
+      // A recorded flight: played through it puts the watching game where the flight was at each
+      // moment; seeking (back or forth) starts from a key snapshot and comes to the same state.
+      const std::string path = (std::filesystem::temp_directory_path() / "hind-test-replay.hrp").string();
+      net::ReplayWriter rw;
+      net::StartInfo st;
+      st.generation = 3, st.zone = "saratov", st.mission = "SARATT01", st.targets = uint32_t(t1.list.size());
+      net::ReplayInfo ri;
+      ri.pilot = "Test", ri.zone = "saratov", ri.mission = "SARATT01", ri.title = "Hind Conversion", ri.date = 1;
+      bool opened = rw.open(path, ri, st);
+      const size_t u = t1.list.size() - 1;  // one untouched so far
+      std::vector<std::pair<double, glm::vec3>> rec;
+      net::Events none;
+      double t = 0.0;
+      const int perSecond = int(std::lround(1.0 / kDt)), every = std::max(1, perSecond / 30);
+      for (int k = 0; k < 12 * perSecond; ++k) {
+        h1.step({}, kDt);
+        t1.step(kDt);
+        t += kDt;
+        if (k == 7 * perSecond) t1.list[u].destroyed = true, rw.mark(t, net::ReplayMark::Kill);
+        if (k % every == 0) {
+          net::Frame f;
+          f.simTime = t;
+          rw.snapshot(t, a, f, none);
+          rec.push_back({t, h1.pos});
+        }
+      }
+      rw.close();
+      const double fileKb = double(std::filesystem::file_size(path)) / 1024.0;
+      net::ReplayReader rr;
+      std::string why;
+      opened = opened && rr.open(path, why);
+      check(opened && rr.info().title == "Hind Conversion" && std::fabs(rr.length() - rec.back().first) < 1e-6 && rr.marks().size() == 1 &&
+                rr.start().generation == 3,
+            "replay: the file's header, length and marks (kB for 12 s)", fileKb);
+      const auto playTo = [&](double to) {
+        std::vector<uint8_t> bytes;
+        double at = 0.0;
+        bool any = true;
+        while (rr.next(to, bytes, at)) {
+          net::Reader r(bytes);
+          uint32_t g = 0;
+          net::Frame f;
+          net::Events e;
+          any = net::Mirror::read(r, g, b, f, e) && g == 3 && any;
+        }
+        return any;
+      };
+      const auto posAt = [&](double to) {
+        glm::vec3 p{0.0f};
+        for (const auto& r : rec)
+          if (r.first <= to) p = r.second;
+        return p;
+      };
+      bool through = playTo(rr.length());
+      float off = glm::distance(h2.pos, rec.back().second);
+      const bool killed = t2.list[u].destroyed;
+      rr.seek(2.0);
+      through = playTo(2.0) && through;
+      off = std::max(off, glm::distance(h2.pos, posAt(2.0)));
+      const bool alive = !t2.list[u].destroyed;
+      rr.seek(9.3);
+      through = playTo(9.3) && through;
+      off = std::max(off, glm::distance(h2.pos, posAt(9.3)));
+      check(through && killed && alive && t2.list[u].destroyed && off < 1e-3f, "replay: played and sought back and forth, the same state (m off)",
+            double(off));
+      std::filesystem::remove(path);
+    }
 
     // Over the loopback, in pieces as TCP likes.
     net::Listener listener;

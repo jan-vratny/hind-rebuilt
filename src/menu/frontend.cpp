@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <ctime>
 #include <fstream>
 #include <iterator>
@@ -26,7 +27,7 @@ enum Id {
   kRecLast, kRecNext, kRecAir, kRecVehicles, kRecShips,
   kGoTo, kBack, kCommit, kInfinite, kNoCrash, kWsoAllies, kGunnerHints, kUkraineStores,
   kHelp, kGoPrefs, kGoLogs, kGoQuit, kGoRecognition, kGoAnimations,
-  kLogCreate, kLogRename, kLogDelete,
+  kLogCreate, kLogRename, kLogDelete, kLogReplays, kReplayPlay, kReplayDelete,
   kPref0, kPrefLast = kPref0 + 13, kPrefJoyDevice, kPrefJoyLearn,
   kNetName, kNetGame, kNetHost, kNetSeat, kNetJoin, kNetAddress,
 };
@@ -99,6 +100,9 @@ constexpr float kPilotRow = 20.0f;
 const glm::vec2 kLogCreateLo{486, 375}, kLogCreateHi{618, 391};
 const glm::vec2 kLogRenameLo{486, 393}, kLogRenameHi{618, 409};
 const glm::vec2 kLogDeleteLo{486, 411}, kLogDeleteHi{618, 427};
+const glm::vec2 kLogReplaysLo{486, 351}, kLogReplaysHi{618, 367};
+// The replays' page: the list as the missions', Play where Commit is and Delete under it.
+const glm::vec2 kReplayDeleteLo{532, 359}, kReplayDeleteHi{612, 375};
 const char* const kMedalBrushes[3] = {"MED_RED.BBM", "MED_LENI.BBM", "MED_GOLD.BBM"};
 const char* const kMedalPictures[3] = {"MED_RED.LBM", "MED_LENI.LBM", "MED_GOLD.LBM"};
 const char* const kPromotionPictures[5] = {"", "PRM_LT.LBM", "PRM_CPT.LBM", "PRM_MJR.LBM", "PRM_LCOL.LBM"};
@@ -446,6 +450,8 @@ bool FrontEnd::openByName(const std::string& name) {
   else if (name == "animations") playAnimation();
   else if (name == "prefs" || name == "preferences") open(Page::Prefs);
   else if (name == "topten") topFrom_ = Page::Quick, open(Page::TopTen);
+  else if (name == "log") open(Page::Log);
+  else if (name == "replays") openReplays();
   else return false;
   return true;
 }
@@ -489,6 +495,7 @@ std::vector<FrontEnd::Item> FrontEnd::stoneButtons() const {
     case Page::Log:
     case Page::Award:
     case Page::Animation:
+    case Page::Replays:
     case Page::Network: break;
   }
   return v;
@@ -517,6 +524,7 @@ std::vector<FrontEnd::Item> FrontEnd::items() const {
     v.push_back({kLogCreate, kLogCreateLo, kLogCreateHi, -1, "Create", SDL_SCANCODE_C, int(log_->pilots.size()) < sim::PilotLog::kMaxPilots});
     v.push_back({kLogRename, kLogRenameLo, kLogRenameHi, -1, "Rename", SDL_SCANCODE_R, someone && !log_->pilot().immortal});
     v.push_back({kLogDelete, kLogDeleteLo, kLogDeleteHi, -1, "Delete", SDL_SCANCODE_D, someone && !log_->pilot().immortal});
+    v.push_back({kLogReplays, kLogReplaysLo, kLogReplaysHi, -1, "Replays", SDL_SCANCODE_P, someone});
   }
   if (page_ == Page::Prefs && cfg_) {
     for (int i = 0; i < kPrefCount; ++i)
@@ -533,6 +541,11 @@ std::vector<FrontEnd::Item> FrontEnd::items() const {
     v.push_back({kNetSeat, kNetSeatLo, kNetSeatHi, -2, "Seat", SDL_SCANCODE_S, true});
     v.push_back({kNetJoin, kNetJoinLo, kNetJoinHi, -2, row ? "Join " + row->pilot : "Join", SDL_SCANCODE_J, row && !hosting_});
     v.push_back({kNetAddress, kNetAddressLo, kNetAddressHi, -2, "Address", SDL_SCANCODE_A, !hosting_});
+  }
+  if (page_ == Page::Replays) {
+    const bool row = replayRow_ >= 0 && replayRow_ < int(replays_.size());
+    v.push_back({kReplayPlay, kCommitLo, kCommitHi, -1, "Play", SDL_SCANCODE_UNKNOWN, row});
+    v.push_back({kReplayDelete, kReplayDeleteLo, kReplayDeleteHi, -1, replayDeleting_ ? "Delete it?" : "Delete", SDL_SCANCODE_UNKNOWN, row});
   }
   if (page_ == Page::Missions) {
     v.push_back({kCommit, kCommitLo, kCommitHi, -1, "Commit", SDL_SCANCODE_UNKNOWN, selected_ >= 0});
@@ -579,6 +592,7 @@ void FrontEnd::back() {
     case Page::Missions: open(list_ == List::Training ? Page::Flight : Page::World); break;
     case Page::Exit: open(exitFrom_); break;
     case Page::Log: open(Page::Main); break;
+    case Page::Replays: open(Page::Log); break;
     case Page::Network: open(Page::Flight); break;
     case Page::Recognition: open(recFrom_); break;
     case Page::Animation: open(animFrom_); break;
@@ -747,6 +761,27 @@ FrontResult FrontEnd::activate(int id) {
       break;
     case kLogDelete:
       if (log_ && log_->remove(log_->current)) saveLog();
+      break;
+    case kLogReplays: openReplays(); break;
+    case kReplayPlay:
+      if (replayRow_ < 0 || replayRow_ >= int(replays_.size())) break;
+      replayChoice_ = replays_[size_t(replayRow_)].path;
+      return FrontResult::Replay;
+    case kReplayDelete:
+      // Twice: gone for good.
+      if (replayRow_ < 0 || replayRow_ >= int(replays_.size())) break;
+      if (!replayDeleting_) {
+        replayDeleting_ = true;
+        break;
+      }
+      {
+        std::error_code ec;
+        std::filesystem::remove(replays_[size_t(replayRow_)].path, ec);
+        if (ec) note("Cannot delete the replay");
+        const int was = replayRow_;
+        openReplays();
+        replayRow_ = std::clamp(was, 0, std::max(0, int(replays_.size()) - 1));
+      }
       break;
     case kGoRecognition:
       if (page_ != Page::Recognition) recFrom_ = page_ == Page::Award ? Page::Main : page_;
@@ -976,6 +1011,16 @@ FrontResult FrontEnd::handleEvent(const SDL_Event& e) {
           if (again) return activate(kNetJoin);
         }
       }
+      // A replay of the list: chosen; twice: played.
+      if (pressed_ < 0 && page_ == Page::Replays && inside(mouse_, kListLo, kListHi)) {
+        const int row = int(std::floor((mouse_.y - kRowTop) / kRowH));
+        if (row >= 0 && row < kRows && replayTop_ + row < int(replays_.size())) {
+          const bool again = replayRow_ == replayTop_ + row && e.button.clicks >= 2;
+          if (replayRow_ != replayTop_ + row) replayDeleting_ = false;
+          replayRow_ = replayTop_ + row;
+          if (again) return activate(kReplayPlay);
+        }
+      }
       // A line of the mission list: chosen; twice: committed.
       if (pressed_ < 0 && page_ == Page::Missions && inside(mouse_, kListLo, kListHi)) {
         const int row = int(std::floor((mouse_.y - kRowTop) / kRowH));
@@ -995,6 +1040,7 @@ FrontResult FrontEnd::handleEvent(const SDL_Event& e) {
     return was >= 0 && itemAt(mouse_) == was ? activate(was) : FrontResult::None;
   }
   if (e.type == SDL_MOUSEWHEEL) {
+    if (page_ == Page::Replays) replayTop_ = std::clamp(replayTop_ - e.wheel.y, 0, std::max(0, int(replays_.size()) - kRows));
     if (page_ != Page::Missions) return FrontResult::None;
     if (inside(mouse_, kInfoLo, kInfoHi)) textLine_ = std::clamp(textLine_ - e.wheel.y, 0, std::max(0, textLines_ - 1));
     else top_ = std::clamp(top_ - e.wheel.y, 0, std::max(0, int(entries_.size()) - kRows));
@@ -1033,6 +1079,18 @@ FrontResult FrontEnd::handleEvent(const SDL_Event& e) {
   const bool enter = sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER || sc == SDL_SCANCODE_SPACE;
   if (page_ == Page::Exit && enter) return press(kYes);
   if (page_ == Page::Campaign && enter) return campaignNext();
+  if (page_ == Page::Replays && !replays_.empty()) {
+    // Up and down the list, Enter plays, Delete (twice) deletes.
+    if (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_PAGEUP || sc == SDL_SCANCODE_PAGEDOWN) {
+      const int step = sc == SDL_SCANCODE_UP ? -1 : sc == SDL_SCANCODE_DOWN ? 1 : sc == SDL_SCANCODE_PAGEUP ? -kRows : kRows;
+      replayRow_ = std::clamp(replayRow_ + step, 0, int(replays_.size()) - 1);
+      replayTop_ = std::clamp(replayTop_, std::max(0, replayRow_ - kRows + 1), replayRow_);
+      replayDeleting_ = false;
+      return FrontResult::None;
+    }
+    if (enter) return activate(kReplayPlay);
+    if (sc == SDL_SCANCODE_DELETE) return activate(kReplayDelete);
+  }
   if (page_ == Page::Log && log_ && (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_DOWN)) {
     const int n = int(log_->pilots.size());
     log_->current = std::clamp(log_->current + (sc == SDL_SCANCODE_DOWN ? 1 : -1), 0, n - 1);
@@ -1172,6 +1230,66 @@ void FrontEnd::drawMissions() {
       canvas_.text(lines[size_t(i)], {kTextLo.x, y}, kWhite);
     if (textLine_ + shown < textLines_) canvas_.text("PgDn ...", {kTextLo.x, kCommitLo.y + 2}, kWhite);
   }
+}
+
+void FrontEnd::openReplays() {
+  replays_.clear();
+  replayRow_ = replayTop_ = 0;
+  replayDeleting_ = false;
+  std::error_code ec;
+  const std::filesystem::path dir = std::filesystem::path(logPath_).parent_path() / "replays";
+  const std::string pilot = log_ && !log_->pilots.empty() ? log_->pilot().name : "";
+  for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
+    if (f.path().extension() != ".hrp" || f.path().filename() == "last.hrp") continue;
+    Replay r;
+    r.path = f.path().string();
+    if (net::ReplayReader::readInfo(r.path, r.info) && r.info.pilot == pilot) replays_.push_back(std::move(r));
+  }
+  std::sort(replays_.begin(), replays_.end(), [](const Replay& a, const Replay& b) { return a.info.date > b.info.date; });
+  open(Page::Replays);
+}
+
+void FrontEnd::drawReplays() {
+  canvas_.image(briefing_, {0, 0}, {640, 480});
+  panel(kListLo, kListHi);
+  const auto when = [](int64_t t, const char* format) {
+    char b[32];
+    const std::time_t tt = std::time_t(t);
+    std::strftime(b, sizeof b, format, std::localtime(&tt));
+    return std::string(b);
+  };
+  if (replays_.empty()) canvas_.text("No replays of this pilot yet", {27, kRowTop + 2}, kDimText);
+  for (int r = 0; r < kRows && replayTop_ + r < int(replays_.size()); ++r) {
+    const int i = replayTop_ + r;
+    const float y = kRowTop + r * kRowH;
+    if (i == replayRow_) canvas_.fill({23, y}, {318, y + 16}, glm::vec4(kRed.r, kRed.g, kRed.b, 0.85f));
+    canvas_.clip({kListLo.x + 4, kListLo.y}, {kListHi.x - 70, kListHi.y});
+    canvas_.text(replays_[size_t(i)].info.title, {27, y + 2}, kWhite);
+    canvas_.noClip();
+    canvas_.text(when(replays_[size_t(i)].info.date, "%d.%m. %H:%M"), {312, y + 2}, kWhite, 1);
+  }
+  if (replayTop_ > 0) canvas_.text("...", {312, 28}, kWhite, 1);
+  if (replayTop_ + kRows < int(replays_.size())) canvas_.text("...", {312, 434}, kWhite, 1);
+  if (replayRow_ < 0 || replayRow_ >= int(replays_.size())) return;
+  const net::ReplayInfo& in = replays_[size_t(replayRow_)].info;
+  panel(kInfoLo, {kInfoHi.x, 200});
+  const int len = int(in.length);
+  char length[16];
+  std::snprintf(length, sizeof length, "%d:%02d", len / 60, len % 60);
+  float y = kTextLo.y;
+  for (const std::string& l : canvas_.wrap(in.title, kTextHi.x - kTextLo.x)) canvas_.text(l, {kTextLo.x, y}, kWhite), y += kInfoLine;
+  y += 6.0f;
+  const std::pair<std::string, std::string> lines[] = {
+      {"Flown:", when(in.date, "%d.%m.%Y %H:%M")},
+      {"Length:", length},
+      {"Pilot:", in.pilot},
+  };
+  for (const auto& l : lines) {
+    canvas_.text(l.first, {kTextLo.x, y}, kWhite);
+    canvas_.text(l.second, {kTextHi.x, y}, kWhite, 1);
+    y += kInfoLine;
+  }
+  if (in.format != net::kReplayFormat) canvas_.text("Recorded by another version", {kTextLo.x, y + 6.0f}, kDimText);
 }
 
 void FrontEnd::drawLog() {
@@ -1702,6 +1820,7 @@ void FrontEnd::draw(int w, int h) {
     case Page::Exit: canvas_.image(exit_, {0, 0}, {640, 480}); break;
     case Page::Missions: drawMissions(); break;
     case Page::Log: drawLog(); break;
+    case Page::Replays: drawReplays(); break;
     case Page::Award: canvas_.image(award_, {0, 0}, {640, 480}); break;
     case Page::Animation: {
       // Twice its size across the screen, on black.

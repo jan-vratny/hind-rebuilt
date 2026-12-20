@@ -31,6 +31,7 @@
 #include "menu/setup.hpp"
 #include "net/link.hpp"
 #include "net/mirror.hpp"
+#include "net/replay.hpp"
 #include "platform/config.hpp"
 #include "platform/input.hpp"
 #include "render/camera.hpp"
@@ -181,6 +182,8 @@ void usage() {
       "  --instrument-lights      start with the instruments' lamps on (L)\n"
       "  --wait-gunner            as --host, the flight standing still until the gunner's game has joined\n"
       "  --screenshot FILE.ppm    save frame 120 to FILE and quit\n"
+      "  --record FILE.hrp        record the flight into FILE (else replays/last.hrp beside hind.ini)\n"
+      "  --replay FILE.hrp        watch a recorded flight (--replay-at S: from S seconds in)\n"
       "  --shot-time S            ... or the frame after S seconds of flight\n"
       "  --shot-cam X,Y,Z[,door]  the camera X m right, Y up, Z back of the helicopter, looking at the nearest\n"
       "                           enemy drone (with door: at the right door gun)\n"
@@ -826,6 +829,8 @@ int main(int argc, char** argv) {
   if (!existed && cfg.save(configPath)) std::printf("Wrote default configuration to %s\n", configPath.c_str());
 
   std::string screenshotPath, modelSheetPath, sheetModel = "mi24";
+  std::string recordPath, replayPath;  // --record: the flight into this file; --replay: watch one
+  double replayStartAt = 0.0;          // --replay-at: from this moment (s)
   float startAlt = -1.0f, startKmh = 0.0f, startBank = 0.0f, startPitch = 0.0f;
   glm::vec3 orbit{0.0f};  // --orbit: distance, yaw, pitch of the external view
   std::string startView = "pilot", autoFire;
@@ -915,6 +920,9 @@ int main(int argc, char** argv) {
       direct = true;
     }
     else if (a == "--screenshot") screenshotPath = next();
+    else if (a == "--record") recordPath = next();
+    else if (a == "--replay") replayPath = next(), direct = true;
+    else if (a == "--replay-at") replayStartAt = std::atof(next().c_str());
     else if (a == "--shot-time") shotTime = std::atof(next().c_str());
     else if (a == "--shot-cam") {
       char at[16] = "";
@@ -1227,6 +1235,16 @@ int main(int argc, char** argv) {
   bool joining = !joinAddress.empty();
   bool joinedFromMenu = false;  // the menus' Network page joined: leaving goes back to them
   bool leaveGame = false;       // he quit the flight of the game he joined from the menus
+  // Watching a recorded flight (--replay, the Pilot's Log): the gunner's game, the file in place
+  // of the pilot's (net/replay.hpp). Its clock (s from the start) runs at a speed of its own;
+  // after a jump the snapshots caught up with make no sounds nor effects.
+  net::ReplayReader replay;
+  bool replaying = false, replayPaused = false;
+  // Just jumped: what lies in pieces by then breaks up without a blast, its pieces already down.
+  bool replaySettle = false;
+  double replayTime = 0.0, replaySilentBefore = -1.0, replayAt = 0.0, loopFrom = -1.0, loopTo = -1.0;
+  float replaySpeed = 1.0f;
+  std::string viewBeforeReplay;
   const int netPort = cfg.getInt("net", "port", net::kDefaultPort);
   net::Listener listener;
   net::Link link;
@@ -1427,6 +1445,9 @@ int main(int argc, char** argv) {
         rememberNames();
         menuJoin = true;
         return true;
+      } else if (r == menu::FrontResult::Replay) {
+        replayPath = front.replayChoice();
+        return true;
       }
       if (r != menu::FrontResult::None) return r == menu::FrontResult::Fly;
       serveInMenus();
@@ -1607,7 +1628,30 @@ int main(int argc, char** argv) {
       saved.save(configPath);
     }
   }
-  if (joining) {
+  if (!replayPath.empty()) {
+    const std::string path = replayPath;
+    replayPath.clear();
+    std::string why;
+    if (!replay.open(path, why)) {
+      std::fprintf(stderr, "%s: %s\n", path.c_str(), why.c_str());
+      if (!menuReady) break;
+      front.note("The replay is " + why);
+      again = true;
+      continue;
+    }
+    replaying = joining = true, joinedFromMenu = menuReady;
+    arcadeRun = quickRun = infiniteWeapons = false;
+    joined = replay.start();
+    viewBeforeReplay = startView, startView = "flyby";
+    replayTime = 0.0, replaySilentBefore = -1.0, replaySpeed = 1.0f, replayPaused = false, loopFrom = loopTo = -1.0;
+    cfg = baseCfg;
+    cfg.set("world", "zone", joined.zone);
+    cfg.set("world", "mission", joined.mission.empty() ? "none" : joined.mission);
+    cfg.set("world", "hour", std::to_string(joined.hour));
+    cfg.set("world", "weather", std::to_string(joined.weather));
+    skipPlanning = true;
+  }
+  if (joining && !replaying) {
     if (!waitForPilot()) {
       if (!joinedFromMenu) break;
       // Back to the menus.
@@ -2076,6 +2120,8 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "%s, using the modelled cockpit\n", path.empty() ? "No cockpit picture" : error.c_str());
   }
   render::Camera camera;
+  render::Flyby flyby;           // a replay's camera drone
+  bool timelineHeld = false;     // a replay's timeline dragged with the mouse
   // The interceptor drone of the seat the camera is at (sim::Projectile::owner: 1 the gunner's
   // sight, 2 the left door, 3 the right), or the one in the drone's camera.
   const auto droneOwner = [&]() {
@@ -2084,6 +2130,7 @@ int main(int argc, char** argv) {
   // Back from the drone's camera to where it was sent from.
   const auto droneHome = [&]() { return droneSeat == 1 ? render::ViewMode::Gunner : render::ViewMode::Door; };
   if (startView == "external") camera.mode = render::ViewMode::External;
+  if (startView == "flyby") camera.mode = render::ViewMode::Flyby;
   // The other external views from the start (development): the weapon's once one is launched.
   if (startView == "weapon") camera.mode = render::ViewMode::Weapon;
   if (startView == "target") camera.mode = render::ViewMode::Target;
@@ -2148,13 +2195,25 @@ int main(int argc, char** argv) {
   net::GunnerInput gunnerIn;
   std::vector<uint8_t> gunnerActions;
   Uint64 snapshotAt = 0;      // the gunner's: ms of the last snapshot
+  // The flight recorded for watching again (net/replay.hpp): from the take-off on, 30 snapshots
+  // a second of the game's time, the events in between collected for them.
+  net::ReplayWriter recorder;
+  net::Events recEvents;
+  bool recStarted = false;
+  double recTimer = 0.0, recStart = 0.0;
+  int recKills = 0;
+  bool recDown = true, recCrashed = false;
+  float recAirframe = 100.0f;
+  double recLaunchAt = -10.0, recAirborneAt = 0.0;
   auto radio = [&](int id) {
     sound.radio(id);
     if (!peers.empty()) netEvents.radio.push_back(id);
+    if (recorder.active()) recEvents.radio.push_back(id);
   };
   auto effect = [&](int id) {
     sound.effect(id);
     if (!peers.empty()) netEvents.effects.push_back(id);
+    if (recorder.active()) recEvents.effects.push_back(id);
   };
   // D in the air with door guns: the door gunners fire by themselves, or hold fire (and their
   // guns are only the player's).
@@ -2370,6 +2429,7 @@ int main(int argc, char** argv) {
     hudChosen = false;
     airborne = 0.0;
     ++netGeneration;
+    recStarted = false;
     crewHome = startPad;
     for (auto& p : peers) p->startSent = false;
     heli.resetOnGround(startPad, startHeading);
@@ -2543,6 +2603,21 @@ int main(int argc, char** argv) {
     }
     return v;
   };
+  // A replay to this moment (s): from the key snapshot before it, caught up with silently.
+  const auto replaySeek = [&](double t) {
+    replayTime = std::clamp(t, 0.0, replay.length());
+    replay.seek(replayTime);
+    replaySilentBefore = replayTime;
+    // What this game made of the snapshots (the wrecks, the fires, our Hind in pieces) belongs to
+    // the moment left: the key snapshot says anew what is destroyed.
+    for (sim::Vehicle& v : targets.list) v.destroyed = v.brokenUp = v.turretOff = false, v.sinceDestroyed = 0.0f;
+    effects.clear();
+    debris.reset(), wrecks.clear(), unitWrecks.clear(), othersDown.clear();
+    camera.stopCrashOrbit();
+    wasCrashed = false;
+    replaySettle = true;
+  };
+  if (replaying && replayStartAt > 0.0) replaySeek(replayStartAt), replayStartAt = 0.0;
   std::vector<std::string> debriefLines;
   if (haveMission && !skipPlanning && (screenshotPath.empty() || !planScreen.empty())) {
     plan();
@@ -2662,8 +2737,76 @@ int main(int argc, char** argv) {
         continue;
       }
       if (endAsk && e.type == SDL_KEYDOWN) continue;
+      // Watching a replay: its own keys, the mouse on its timeline and turning the camera drone;
+      // the views, zooming and leaving go on below as in a game.
+      if (replaying) {
+        int winW = 1, winH = 1;
+        SDL_GetWindowSize(window, &winW, &winH);
+        // The timeline (Hud::drawReplay): 10..90 % across, 22..58 px of 1080 up from the bottom.
+        const auto onTimeline = [&](int x, int y) {
+          const float fx = float(x) / float(std::max(1, winW)), up = float(winH - y) / float(std::max(1, winH)) * 1080.0f;
+          return fx >= 0.08f && fx <= 0.92f && up >= 18.0f && up <= 62.0f;
+        };
+        const auto timelineAt = [&](int x) { return std::clamp((float(x) / float(std::max(1, winW)) - 0.1f) / 0.8f, 0.0f, 1.0f) * replay.length(); };
+        if (e.type == SDL_KEYDOWN) {
+          const SDL_Scancode sc = e.key.keysym.scancode;
+          const bool shift = e.key.keysym.mod & KMOD_SHIFT, alt = e.key.keysym.mod & KMOD_ALT;
+          static constexpr float kSpeeds[] = {0.25f, 0.5f, 1.0f, 2.0f, 4.0f, 8.0f};
+          const int at = int(std::find(std::begin(kSpeeds), std::end(kSpeeds), replaySpeed) - std::begin(kSpeeds));
+          bool used = true;
+          if (sc == SDL_SCANCODE_SPACE) {
+            if (!e.key.repeat) {
+              if (replayPaused && replayTime >= replay.length() - 0.01) replaySeek(0.0);
+              replayPaused = !replayPaused;
+            }
+          } else if (!alt && (sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_RIGHT)) {
+            replaySeek(replayTime + (sc == SDL_SCANCODE_RIGHT ? 1.0 : -1.0) * (shift ? 60.0 : 10.0));
+          } else if (sc == SDL_SCANCODE_HOME) {
+            replaySeek(0.0);
+          } else if (sc == SDL_SCANCODE_END) {
+            replaySeek(replay.length());
+          } else if (sc == SDL_SCANCODE_EQUALS || sc == SDL_SCANCODE_KP_PLUS) {
+            replaySpeed = kSpeeds[std::min(at + 1, int(std::size(kSpeeds)) - 1)];
+          } else if (sc == SDL_SCANCODE_MINUS || sc == SDL_SCANCODE_KP_MINUS) {
+            replaySpeed = kSpeeds[std::max(std::min(at, int(std::size(kSpeeds))) - 1, 0)];
+          } else if (sc == SDL_SCANCODE_LEFTBRACKET) {
+            loopFrom = replayTime;
+            if (loopTo <= loopFrom) loopTo = -1.0;
+          } else if (sc == SDL_SCANCODE_RIGHTBRACKET) {
+            loopTo = replayTime;
+            if (loopFrom < 0.0 || loopFrom >= loopTo) loopFrom = std::max(0.0, loopTo - 10.0);
+          } else if (sc == SDL_SCANCODE_BACKSLASH) {
+            loopFrom = loopTo = -1.0;
+          } else if (sc == SDL_SCANCODE_D) {
+            camera.mode = render::ViewMode::Flyby;
+          } else {
+            used = false;
+          }
+          if (used) continue;
+        }
+        if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT && onTimeline(e.button.x, e.button.y)) {
+          timelineHeld = true;
+          replaySeek(timelineAt(e.button.x));
+          continue;
+        }
+        if (e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT && timelineHeld) {
+          timelineHeld = false;
+          continue;
+        }
+        if (e.type == SDL_MOUSEMOTION) {
+          if (timelineHeld) replaySeek(timelineAt(e.motion.x));
+          else if ((e.motion.state & SDL_BUTTON_LMASK) && camera.mode == render::ViewMode::Flyby)
+            flyby.turn(-float(e.motion.xrel) * 0.006f, float(e.motion.yrel) * 0.006f);
+          continue;
+        }
+        if (e.type == SDL_MOUSEWHEEL && camera.mode == render::ViewMode::Flyby) {
+          flyby.zoom(e.wheel.y > 0 ? 0.85f : 1.18f);
+          continue;
+        }
+        if (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) continue;
+      }
       // Paused, the game answers to P alone (and to leaving it, and the screenshot).
-      const bool frozen = keyPause || (mirrored && paused);
+      const bool frozen = keyPause || (mirrored && paused && !replaying);
       input.setFrozen(frozen);
       platform::Action action = input.handleEvent(e);
       if (action == platform::Action::Screenshot) {
@@ -2705,6 +2848,23 @@ int main(int argc, char** argv) {
         // Enter (as the Hind's weapons): the bow for the M60 and back.
         if (action == Action::WeaponSelect && !bowman.dead()) bowman.change();
         if (action != Action::Quit) action = Action::None;
+      }
+      // A replay only shows: the views, zooming (the camera drone's too), P as the space bar,
+      // leaving.
+      if (replaying) {
+        using platform::Action;
+        if (camera.mode == render::ViewMode::Flyby && (action == Action::ZoomIn || action == Action::ZoomOut))
+          flyby.zoom(action == Action::ZoomIn ? 0.8f : 1.25f), action = Action::None;
+        if (action == Action::Pause) replayPaused = !replayPaused, action = Action::None;
+        // The outside view: the camera drone first, again the game's own external view.
+        if (action == Action::ViewExternal && camera.mode != render::ViewMode::Flyby) camera.mode = render::ViewMode::Flyby, action = Action::None;
+        switch (action) {
+          case Action::ViewPilot: case Action::ViewGunner: case Action::ViewExternal: case Action::ViewDoor:
+          case Action::ViewWeapon: case Action::ViewTarget: case Action::ViewRemote: case Action::ViewSpectator:
+          case Action::ViewWatch: case Action::ViewWatchBack: case Action::ViewCenter: case Action::ZoomIn:
+          case Action::ZoomOut: case Action::Quit: case Action::EndMission: break;
+          default: action = Action::None;
+        }
       }
       // The gunner's game only looks: its own view, and quitting.
       if (mirrored) {
@@ -2995,7 +3155,7 @@ int main(int argc, char** argv) {
         case platform::Action::WeaponSafe: weapons.makeSafe(); break;
         case platform::Action::None: break;
       }
-      if (mirrored) {
+      if (mirrored && !replaying) {
         const bool seat = camera.mode == render::ViewMode::Pilot || camera.mode == render::ViewMode::Gunner || camera.mode == render::ViewMode::Door;
         if (seat && (camera.mode != crewSeat || (crewSeat == render::ViewMode::Door && camera.doorSide != crewDoor)))
           camera.mode = crewSeat, camera.doorSide = crewDoor;
@@ -3014,7 +3174,7 @@ int main(int argc, char** argv) {
     }
     // The world's own clock: the flight, the targets, the crews (the controls and the view keep
     // the real one).
-    const float simDt = frameDt * float(timeScale);
+    const float simDt = replaying ? frameDt * replaySpeed : frameDt * float(timeScale);
 
     // The mouse aims the gun in the gunner's seat and at a door (caught in the window there).
     if (autoDrone && !mirrored && simTime > 0.3 && camera.mode == render::ViewMode::Door &&
@@ -3024,7 +3184,7 @@ int main(int argc, char** argv) {
     const bool aimView = camera.mode == render::ViewMode::Gunner || camera.mode == render::ViewMode::Door || droneView;
     // The pause darkening in or out (real time); out, the game runs on.
     if (keyPause && !paused) keyPause = unpausing = false;
-    pauseDim = std::clamp(pauseDim + ((keyPause && !unpausing) || (mirrored && paused) ? frameDt : -frameDt), 0.0f, 1.0f);
+    pauseDim = std::clamp(pauseDim + ((keyPause && !unpausing) || (mirrored && paused && !replaying) ? frameDt : -frameDt), 0.0f, 1.0f);
     if (unpausing && pauseDim <= 0.0f) paused = keyPause = unpausing = false;
     input.setMouseAim(!planning && page.empty() && (aimView || bowmanGame) && !shotFbo && !camera.crashOrbit() && !paused);
     bool mouseTurned = false;
@@ -3446,14 +3606,28 @@ int main(int argc, char** argv) {
     if (joining) {
       // The gunner's game: things move on as they were moving, until the next snapshot says how
       // they are.
+      // (A replay's: at its own speed.)
+      const float netDt = replaying ? frameDt * replaySpeed : frameDt;
       if (!paused) {
-        net::Mirror::advance(wingmanGame ? peerWorld : netWorld, frameDt);
-        for (sim::Projectile& p : netWingShots) p.pos += p.vel * float(frameDt), p.age += float(frameDt);
+        net::Mirror::advance(wingmanGame ? peerWorld : netWorld, netDt);
+        for (sim::Projectile& p : netWingShots) p.pos += p.vel * netDt, p.age += netDt;
       }
       uint8_t type;
       std::vector<uint8_t> bytes;
       bool waiting = !page.empty() && netFrame.page.empty();
-      while (running && link.receive(type, bytes)) {
+      if (replaying) {
+        // The replay's clock: round the loop marked, stopping at the end.
+        if (!replayPaused) replayTime += netDt;
+        if (loopFrom >= 0.0 && loopTo > loopFrom && replayTime >= loopTo) replaySeek(loopFrom);
+        if (replayTime >= replay.length()) replayTime = replay.length(), replayPaused = true;
+      }
+      // The next message: the pilot's game's, or the replay's snapshot due by its clock.
+      const auto receive = [&](uint8_t& t, std::vector<uint8_t>& b) {
+        if (!replaying) return link.receive(t, b);
+        t = net::Snapshot;
+        return replay.next(replayTime, b, replayAt);
+      };
+      while (running && receive(type, bytes)) {
         net::Reader r(bytes);
         if (type == net::Start) {
           net::StartInfo st;
@@ -3490,6 +3664,12 @@ int main(int argc, char** argv) {
             continue;
           }
           if (generation != joined.generation) continue;
+          if (replaying) {
+            // Caught up with after a jump: as it stands, nothing heard nor blown up again; faster
+            // or slower than it was: the effects seen, the cockpit and the radio not heard.
+            if (replayAt < replaySilentBefore) ev.clear();
+            if (replaySpeed != 1.0f) ev.radio.clear(), ev.effects.clear(), ev.fired.clear();
+          }
           netFrame = frame;
           netWingStores = frame.wingStores, netWingShots = frame.wingShots;
           waiting = false;
@@ -3537,15 +3717,15 @@ int main(int argc, char** argv) {
         }
       }
       if (!waiting) page = netFrame.page;
-      paused = waiting || netFrame.paused;
+      paused = replaying ? replayPaused : waiting || netFrame.paused;
       if (mirrored) prevPos = heli.pos, prevOrient = heli.orient, accumulator = 0.0;
       // In the flight the snapshots come 60 times a second: none for long, the line is dead
       // (a cable out, the other computer asleep) even if the connection has not said so.
-      if (link.open() && !waiting && SDL_GetTicks64() - snapshotAt > kNetSilenceMs) {
+      if (!replaying && link.open() && !waiting && SDL_GetTicks64() - snapshotAt > kNetSilenceMs) {
         std::printf("Network game: nothing from the pilot's game for %d s\n", int(kNetSilenceMs / 1000));
         link.close();
       }
-      if (!link.open()) {
+      if (!replaying && !link.open()) {
         std::printf("Network game: the pilot's game is gone\n");
         pilotGone = "THE CONNECTION TO THE PILOT'S GAME WAS LOST.";
         running = false;
@@ -3673,6 +3853,13 @@ int main(int argc, char** argv) {
     }
     for (sim::WeaponType w : weapons.fired) sound.fired(w);
     if (!peers.empty()) netEvents.fired.insert(netEvents.fired.end(), weapons.fired.begin(), weapons.fired.end());
+    if (recorder.active()) {
+      recEvents.fired.insert(recEvents.fired.end(), weapons.fired.begin(), weapons.fired.end());
+      // A launch on the timeline (not the guns' rounds; one for a salvo).
+      for (sim::WeaponType w : weapons.fired)
+        if (w != sim::WeaponType::YakB && w != sim::WeaponType::Upk23 && w != sim::WeaponType::DoorGun && simTime - recLaunchAt > 2.0)
+          recorder.mark(simTime - recStart, net::ReplayMark::Launch), recLaunchAt = simTime;
+    }
     weapons.fired.clear();
     if (!joining) {
     // Mines: where a compartment was let go (the WSO says if it was on target), the mines lying
@@ -3767,14 +3954,21 @@ int main(int argc, char** argv) {
     }
     }
     // A crash: a fireball, and the helicopter breaks up into its parts, which fly apart.
+    // (A replay's jump: the pieces where they came to rest, without the blast.)
+    const auto settle = [&](sim::Debris& d) {
+      if (replaySettle)
+        for (int k = 0; k < 600; ++k) d.step(terrain, 1.0f / 60.0f);
+    };
     if (heli.crashed && !wasCrashed) {
       const glm::vec3 at = heli.pos + glm::vec3(0.0f, 1.0f, 0.0f);
-      effects.impact({sim::WeaponType::Fab250, at});
-      effects.impact({sim::WeaponType::S8, at, -1, true});
+      if (!replaySettle) {
+        effects.impact({sim::WeaponType::Fab250, at});
+        effects.impact({sim::WeaponType::S8, at, -1, true});
+      }
       if (meshes.original)
-        debris.start(heli.pos, heli.orient, heli.crashVel, meshes.pieceCentres, meshes.pieceRadii);
+        debris.start(heli.pos, heli.orient, heli.crashVel, meshes.pieceCentres, meshes.pieceRadii), settle(debris);
       // Seen from outside, the camera circling round (the bowman sees it from where he stands).
-      if (!bowmanGame) camera.startCrashOrbit();
+      if (!bowmanGame && !replaySettle) camera.startCrashOrbit();
     }
     wasCrashed = heli.crashed;
     // Down, a moment on our wreck; then round the Hinds still flying, the next when it is gone.
@@ -3802,11 +3996,13 @@ int main(int argc, char** argv) {
         bool& was = othersDown[h];
         if (h->crashed && !was) {
           const glm::vec3 at = h->pos + glm::vec3(0.0f, 1.0f, 0.0f);
-          effects.impact({sim::WeaponType::Fab250, at});
-          effects.impact({sim::WeaponType::S8, at, -1, true});
+          if (!replaySettle) {
+            effects.impact({sim::WeaponType::Fab250, at});
+            effects.impact({sim::WeaponType::S8, at, -1, true});
+          }
           // (Over the network only its pose comes, not how it hit: as if falling.)
           const glm::vec3 v = glm::length(h->crashVel) > 0.1f ? h->crashVel : glm::vec3(0.0f, -8.0f, 0.0f);
-          if (meshes.original) wrecks.emplace_back().start(h->pos, h->orient, v, meshes.pieceCentres, meshes.pieceRadii);
+          if (meshes.original) wrecks.emplace_back().start(h->pos, h->orient, v, meshes.pieceCentres, meshes.pieceRadii), settle(wrecks.back());
         }
         was = h->crashed;
       }
@@ -3823,17 +4019,22 @@ int main(int argc, char** argv) {
           // (On the ground its model has its wheels at its place, in the air its middle.)
           const bool aloft = v.pos.y > terrain.groundHeight(v.pos.x, v.pos.z) + 1.5f;
           const glm::vec3 middle = v.pos + glm::vec3(0.0f, aloft ? 0.0f : sim::Helicopter::kRestHeight, 0.0f);
-          effects.impact({sim::WeaponType::Fab250, middle});
-          effects.impact({sim::WeaponType::S8, middle, -1, true});
+          if (!replaySettle) {
+            effects.impact({sim::WeaponType::Fab250, middle});
+            effects.impact({sim::WeaponType::S8, middle, -1, true});
+          }
           wrecks.emplace_back().start(middle, o, fall, meshes.pieceCentres, meshes.pieceRadii);
+          settle(wrecks.back());
         } else if (const render::VehicleRenderer::Pieces& pieces = vehicles.pieces(v.kind); !pieces.meshes.empty()) {
           // A tank stays where it is, burnt out; a Russian one's turret goes up in the air.
           const bool tank = t.arms == sim::Arms::TankGun;
           (tank ? v.turretOff : v.brokenUp) = true;
           unitWrecks.push_back({sim::Debris(), v.kind});
           unitWrecks.back().debris.start(v.pos, o, tank ? glm::vec3(0.0f, 22.0f, 0.0f) : fall, pieces.centres, pieces.radii);
+          settle(unitWrecks.back().debris);
         }
       }
+      replaySettle = false;
       if (!paused) {
         for (sim::Debris& w : wrecks) w.step(terrain, simDt);
         for (UnitWreck& w : unitWrecks) w.debris.step(terrain, simDt);
@@ -3871,6 +4072,10 @@ int main(int argc, char** argv) {
       if (!peers.empty()) {
         netEvents.impacts.insert(netEvents.impacts.end(), impacts.begin(), impacts.end());
         netEvents.enemy.insert(netEvents.enemy.end(), enemyEvents.begin(), enemyEvents.end());
+      }
+      if (recorder.active()) {
+        recEvents.impacts.insert(recEvents.impacts.end(), impacts.begin(), impacts.end());
+        recEvents.enemy.insert(recEvents.enemy.end(), enemyEvents.begin(), enemyEvents.end());
       }
       effects.follow(targets);
       effects.update(simDt, allShots());
@@ -4040,6 +4245,16 @@ int main(int argc, char** argv) {
         case render::ViewMode::Weapon:
           if (weaponSeen) cs = camera.orbit(weaponAt, std::atan2(weaponDir.x, -weaponDir.z), terrain, 0.3f);
           break;
+        case render::ViewMode::Flyby: {
+          // A replay's camera drone (Alt + arrows turn it too).
+          const Uint8* keys = SDL_GetKeyboardState(nullptr);
+          if (keys[SDL_SCANCODE_LALT] || keys[SDL_SCANCODE_RALT]) {
+            const float yaw = float(keys[SDL_SCANCODE_LEFT]) - float(keys[SDL_SCANCODE_RIGHT]), pitch = float(keys[SDL_SCANCODE_UP]) - float(keys[SDL_SCANCODE_DOWN]);
+            if (yaw != 0.0f || pitch != 0.0f) flyby.turn(yaw * 1.2f * frameDt, pitch * 0.8f * frameDt);
+          }
+          cs = flyby.step(pos + glm::vec3(0.0f, 1.0f, 0.0f), frameDt * (replayPaused ? 0.0f : 1.0f), terrain);
+          break;
+        }
         case render::ViewMode::Drone: {
           // From the interceptor this door flies, along its flight; when it is gone (off by its
           // target, into the ground, its battery flat; not yet out over the network), a moment
@@ -4813,6 +5028,14 @@ int main(int argc, char** argv) {
       hd.dim = pauseDim;
       hd.timeScale = timeScale;
       if (arcadeRun) hd.score = arcadeScore;
+      if (replaying) {
+        hd.replay = true, hd.replayPaused = replayPaused, hd.replayTime = replayTime, hd.replayLength = replay.length();
+        hd.loopFrom = loopFrom, hd.loopTo = loopTo, hd.replaySpeed = replaySpeed;
+        hd.replayMarks.clear();
+        for (const auto& m : replay.marks()) hd.replayMarks.push_back({m.first, int(m.second)});
+        hd.replayTitle = replay.info().title;
+        for (char& c : hd.replayTitle) c = char(std::toupper(static_cast<unsigned char>(c)));
+      }
       hd.joystick = input.joystickActive();
       hd.message = heli.message;
       if (usePicture) {
@@ -5116,6 +5339,95 @@ int main(int argc, char** argv) {
     }
     // Our game's other players (the host's, or our crew when we fly a wingman's Hind): newcomers
     // let in, the start of each flight and then its snapshots to each, what they do read back.
+    // A flight's start as the other players' games (and a recording) set it up.
+    const auto startInfo = [&](int slot) {
+      net::StartInfo st;
+      st.generation = joining ? joined.generation : netGeneration;
+      st.zone = cfg.getString("world", "zone", "");
+      st.mission = haveMission ? mission.name : "";
+      st.loadout = loadout;
+      st.home = crewHome, st.heading = startHeading;
+      if (huntAir || (joining && airStarted)) {
+        // In the air: by our Hind where it flies now (a wingman joining later too).
+        st.airStart = 1, st.infiniteFuel = 1, st.airAltitude = kHuntAltitude;
+        if (!heli.crashed) {
+          const glm::vec3 f = heli.forward();
+          st.home = {heli.pos.x, heli.pos.z}, st.heading = std::atan2(f.x, -f.z);
+          st.airAltitude = std::max(heli.pos.y - terrain.groundHeight(heli.pos.x, heli.pos.z), 50.0f);
+        } else if (huntAir) {
+          st.home = huntHome, st.heading = huntHeading;
+        }
+      }
+      st.flightModel = int(heli.model);
+      st.hour = haveMission ? mission.startHour : freeHour, st.weather = freeWeather;
+      net::Mirror::route(missionState, st.route, st.routeAlts);
+      st.targets = uint32_t(targets.list.size());
+      st.slot = uint32_t(std::max(slot, 0));
+      st.game = hosting ? netGame : joinGame;
+      st.infiniteWeapons = weapons.infiniteAmmo ? 1 : 0, st.doorReloads = weapons.doorReloads ? 1 : 0, st.noCrash = heli.noCrash ? 1 : 0;
+      return st;
+    };
+    // What a snapshot carries of the game's other Hinds: not the one it is of, nor the
+    // receiver's own.
+    const auto othersFor = [&](int slot) {
+      std::vector<net::HindPose> v;
+      if (joining) {
+        if (peerFlying) v.push_back(net::HindPose::of(peerHeli));
+        for (const auto& h : otherHelis) v.push_back(net::HindPose::of(*h));
+      }
+      for (size_t k = 0; k < wings.size(); ++k)
+        if (wings[k]->flying && int(k) != slot) v.push_back(net::HindPose::of(wings[k]->heli)), v.back().id = int8_t(k + 1);
+      return v;
+    };
+    // The flight recorded (net/replay.hpp): from the take-off, 30 snapshots a second of the
+    // game's time (none while it stands still), and the moments for the timeline.
+    if (!planning && !recStarted && !joining && !bowmanGame && (!recordPath.empty() || (screenshotPath.empty() && cfg.getBool("replay", "record", true)))) {
+      recStarted = true;
+      std::string path = recordPath;
+      if (path.empty()) {
+        const std::filesystem::path dir = std::filesystem::path(configPath).parent_path() / "replays";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        path = (dir / "last.hrp").string();
+      }
+      net::ReplayInfo info;
+      info.date = int64_t(std::time(nullptr));
+      info.pilot = pilotLog.pilot().name;
+      info.zone = cfg.getString("world", "zone", "");
+      info.mission = haveMission ? mission.name : "";
+      info.title = haveMission ? mission.title : quickRun ? "Quickstart" : "Free flight";
+      if (!recorder.open(path, info, startInfo(-1))) std::fprintf(stderr, "Replay: cannot write %s\n", path.c_str());
+      recEvents.clear();
+      recStart = simTime, recTimer = 1.0;
+      recKills = int(std::count_if(targets.list.begin(), targets.list.end(), [](const sim::Vehicle& v) { return v.destroyed; }));
+      recDown = heli.weightOnWheels > 0.0f, recCrashed = heli.crashed, recAirframe = heli.damage.airframe;
+      recAirborneAt = simTime;
+    }
+    if (recorder.active() && !planning && !paused) {
+      recTimer += frameDt;
+      if (recTimer >= 1.0 / net::kReplayRate) {
+        recTimer = 0.0;
+        const double t = simTime - recStart;
+        const int kills = int(std::count_if(targets.list.begin(), targets.list.end(), [](const sim::Vehicle& v) { return v.destroyed; }));
+        if (kills > recKills) recorder.mark(t, net::ReplayMark::Kill);
+        recKills = kills;
+        if (heli.damage.airframe < recAirframe - 0.5f) recorder.mark(t, net::ReplayMark::Hit);
+        recAirframe = heli.damage.airframe;
+        if (heli.crashed && !recCrashed) recorder.mark(t, net::ReplayMark::Crash);
+        recCrashed = heli.crashed;
+        // A landing: down again after flying a while (not each bounce).
+        const bool down = heli.weightOnWheels > 0.0f;
+        if (recDown && !down) recAirborneAt = simTime;
+        if (!recDown && down && !heli.crashed && simTime - recAirborneAt > 5.0) recorder.mark(t, net::ReplayMark::Landing);
+        recDown = down;
+        net::Frame fr;
+        fr.simTime = simTime, fr.paused = false, fr.controls = input.controls(), fr.cyclicKeys = input.cyclicKeys();
+        fr.others = othersFor(-1);
+        fr.wingStores = wingStores(), fr.wingShots = wingShots();
+        recorder.snapshot(t, netWorld, fr, recEvents);
+        recEvents.clear();
+      }
+    }
     if ((hosting && !joining) || crewHost) {
       announce();
       if (peers.size() < size_t(kMaxPeers)) {
@@ -5128,18 +5440,6 @@ int main(int argc, char** argv) {
       const auto upper = [](std::string t) {
         for (char& c : t) c = char(std::toupper(static_cast<unsigned char>(c)));
         return t;
-      };
-      // What a snapshot carries of the game's other Hinds: not the one it is of, nor the
-      // receiver's own.
-      const auto othersFor = [&](int slot) {
-        std::vector<net::HindPose> v;
-        if (joining) {
-          if (peerFlying) v.push_back(net::HindPose::of(peerHeli));
-          for (const auto& h : otherHelis) v.push_back(net::HindPose::of(*h));
-        }
-        for (size_t k = 0; k < wings.size(); ++k)
-          if (wings[k]->flying && int(k) != slot) v.push_back(net::HindPose::of(wings[k]->heli)), v.back().id = int8_t(k + 1);
-        return v;
       };
       // Up to 60 snapshots a second, the same moment to all (the events since the last go to each).
       netTimer += frameDt;
@@ -5164,30 +5464,7 @@ int main(int argc, char** argv) {
           // Nothing until his Hello says where he sits.
         } else if (!p.wingman() || p.slot >= 0) {
           if (!p.startSent) {
-            net::StartInfo st;
-            st.generation = joining ? joined.generation : netGeneration;
-            st.zone = cfg.getString("world", "zone", "");
-            st.mission = haveMission ? mission.name : "";
-            st.loadout = loadout;
-            st.home = crewHome, st.heading = startHeading;
-            if (huntAir || (joining && airStarted)) {
-              // In the air: by our Hind where it flies now (a wingman joining later too).
-              st.airStart = 1, st.infiniteFuel = 1, st.airAltitude = kHuntAltitude;
-              if (!heli.crashed) {
-                const glm::vec3 f = heli.forward();
-                st.home = {heli.pos.x, heli.pos.z}, st.heading = std::atan2(f.x, -f.z);
-                st.airAltitude = std::max(heli.pos.y - terrain.groundHeight(heli.pos.x, heli.pos.z), 50.0f);
-              } else if (huntAir) {
-                st.home = huntHome, st.heading = huntHeading;
-              }
-            }
-            st.flightModel = int(heli.model);
-            st.hour = haveMission ? mission.startHour : freeHour, st.weather = freeWeather;
-            net::Mirror::route(missionState, st.route, st.routeAlts);
-            st.targets = uint32_t(targets.list.size());
-            st.slot = uint32_t(std::max(p.slot, 0));
-            st.game = hosting ? netGame : joinGame;
-            st.infiniteWeapons = weapons.infiniteAmmo ? 1 : 0, st.doorReloads = weapons.doorReloads ? 1 : 0, st.noCrash = heli.noCrash ? 1 : 0;
+            const net::StartInfo st = startInfo(p.slot);
             net::Writer w;
             st.write(w);
             p.link.send(net::Start, w.bytes);
@@ -5480,6 +5757,63 @@ int main(int argc, char** argv) {
     }
     ++totalFrames;
   }
+  // The flight recorded: kept in the Pilot's Log if the pilot wants it (Y), else let go. (Not
+  // when the game is closed, nor a flight of a few seconds, nor --record's.)
+  if (recorder.active()) {
+    const std::string recorded = recorder.path();
+    const double length = recorder.length();
+    recorder.close();
+    const bool ask = recordPath.empty() && screenshotPath.empty() && !(quitAll && !menuReady) && length >= 5.0;
+    bool keep = false;
+    if (ask) {
+      if (!waitHudReady) waitHudReady = waitHud.init();
+      char len[32];
+      std::snprintf(len, sizeof len, "%d:%02d", int(length) / 60, int(length) % 60);
+      std::string title = haveMission ? mission.title : quickRun ? "QUICKSTART" : "FREE FLIGHT";
+      for (char& c : title) c = char(std::toupper(static_cast<unsigned char>(c)));
+      for (bool asking = true; asking;) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+          if (ev.type == SDL_QUIT) asking = false, quitAll = true;
+          if (ev.type != SDL_KEYDOWN || ev.key.repeat) continue;
+          const SDL_Scancode sc = ev.key.keysym.scancode;
+          if (sc == SDL_SCANCODE_Y || sc == SDL_SCANCODE_Z || sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) keep = true, asking = false;  // Z: Y on a Czech keyboard
+          if (sc == SDL_SCANCODE_N || sc == SDL_SCANCODE_ESCAPE) asking = false;
+        }
+        int dw, dh;
+        SDL_GL_GetDrawableSize(window, &dw, &dh);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, dw, dh);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        if (waitHudReady) {
+          render::HudData hd;
+          hd.cockpit = true;
+          hd.page = {"THE FLIGHT WAS RECORDED", title + " - " + len, "", "SAVE THE REPLAY IN THE PILOT'S LOG? Y / N"};
+          waitHud.draw(hd, dw, dh);
+        }
+        SDL_GL_SwapWindow(window);
+        if (!SDL_GL_GetSwapInterval()) SDL_Delay(15);
+      }
+    }
+    std::error_code ec;
+    if (keep) {
+      // replays/<pilot>-<mission>-<date>.hrp beside hind.ini.
+      std::string who = pilotLog.pilot().name, what = haveMission ? mission.name : quickRun ? "quickstart" : "free";
+      for (std::string* t : {&who, &what})
+        for (char& c : *t)
+          if (!std::isalnum(static_cast<unsigned char>(c))) c = '_';
+      char when[32];
+      const std::time_t now = std::time(nullptr);
+      std::strftime(when, sizeof when, "%Y%m%d-%H%M%S", std::localtime(&now));
+      const std::filesystem::path to = std::filesystem::path(recorded).parent_path() / (who + "-" + what + "-" + when + ".hrp");
+      std::filesystem::rename(recorded, to, ec);
+      if (ec) std::fprintf(stderr, "Replay: cannot keep %s as %s: %s\n", recorded.c_str(), to.string().c_str(), ec.message().c_str());
+      else std::printf("Replay kept: %s\n", to.string().c_str()), front.note("The replay is in the Pilot's Log");
+    } else if (ask) {
+      std::filesystem::remove(recorded, ec);
+    }
+  }
   double seconds = (SDL_GetPerformanceCounter() - startCounter) / freq;
   std::printf("%d frames in %.1f s, average %.0f fps\n", totalFrames, seconds, totalFrames / seconds);
   speak("");  // the briefing's or the debriefing's, left by Exit
@@ -5501,6 +5835,12 @@ int main(int argc, char** argv) {
   if (arcadeRun && menuReady && arcadeScore > 0) {
     std::printf("Arcade score: %d\n", arcadeScore);
     front.enterTopTen(arcadeScore, heli.crashed);
+  }
+  if (replaying) {
+    // Back to the menus (the Pilot's Log's replays it was chosen from), or out.
+    replaying = joining = joinedFromMenu = leaveGame = false;
+    startView = viewBeforeReplay;
+    if (menuReady) front.openByName("replays");
   }
   again = (menuReady || joining) && !quitAll && screenshotPath.empty();
   }

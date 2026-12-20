@@ -30,6 +30,7 @@ bývalých českých Hindů. Vznikají další úpravy a doplňky.
   - [Výsadek a evakuace](#výsadek-a-evakuace)
   - [Nepřítel střílí](#nepřítel-střílí)
 - [Pilot's Log](#pilots-log)
+  - [Záznamy letů](#záznamy-letů)
 - [Hra po síti (pilot a střelec)](#hra-po-síti-pilot-a-střelec)
   - [Z menu: Flight → Network](#z-menu-flight--network)
   - [Zprávy](#zprávy)
@@ -809,6 +810,31 @@ Rozdíly proti originálu, které ještě porovnáme: originál má uživatele s
 (tady jeden seznam) a zajetí (POW) po opuštění mise na nepřátelském území. Nevíme taky
 přesně, které mise se počítají do hodnosti.
 
+### Záznamy letů
+
+Každý let se od vzletu nahrává (tak, jak ho vidí střelec v síťové hře: vrtulník, zbraně,
+jednotky, nepřátelská palba, zvuky), asi 0,4 MB za minutu; zápis výkon skoro nestojí. Po letu se
+hra zeptá „SAVE THE REPLAY IN THE PILOT'S LOG? Y / N“: Y (Enter) ho uloží do `replays/` vedle
+`hind.ini`, N (Esc) ho zahodí. Restart letu (Retry, Backspace) začne nový záznam; ptá se jen na
+poslední let. `[replay] record = 0` v `hind.ini` nahrávání vypne.
+
+Tlačítko Replays (P) na stránce Pilot's Logu ukáže záznamy vybraného pilota, nejnovější nahoře:
+Enter, dvojklik nebo Play záznam přehraje, Delete (dvakrát) ho smaže.
+
+Při přehrávání krouží kolem Hindu kamera-dron, sama se přibližuje a vzdaluje, stoupá a klesá;
+myš (levé tlačítko) nebo Alt + šipky ji otočí, kolečko nebo . a , přiblíží či oddálí, a pět
+sekund po posledním dotyku letí zase sama. D nebo F6 ji vrátí z ostatních pohledů (F2 sedadlo
+pilota, F3 střelce, vnější pohledy jako ve hře; F6 podruhé: vnější pohled hry). Na řízení
+vrtulník při přehrávání nereaguje.
+- **Mezerník** (P): pauza, přehrávání.
+- **← / →:** 10 s zpět nebo dopředu, se Shiftem minuta; Home začátek, End konec.
+- **+ / −:** rychlost ×¼, ×½, ×1, ×2, ×4, ×8 (jinou než ×1 bez zvuků kokpitu a rádia).
+- **[ a ]:** začátek a konec pasáže, která se přehrává dokola (samotné ]: posledních 10 s);
+  \ ji zruší.
+- **Časová osa** dole: kliknutím nebo tažením se na místo skočí. Značky: odpálení žlutě,
+  zničený cíl oranžově, zásah do nás červeně, přistání modře, havárie bíle.
+- **Esc:** zpět na seznam.
+
 ## Hra po síti (pilot a střelec)
 
 ### Z menu: Flight → Network
@@ -1426,6 +1452,12 @@ Hodnoty přepisuje obrazovka výzbroje při každém vzletu.
 | `name` | (pilot z deníku) | tvoje jméno v síťové hře |
 | `game` | (jméno + 's game) | jméno hry, kterou zakládáš |
 
+**[replay]**
+
+| Volba | Výchozí | Význam |
+|---|---|---|
+| `record` | 1 | každý let se nahrává; po něm se hra zeptá, jestli ho uložit do Pilot's Logu (0: nenahrává se) |
+
 **[data]**
 
 | Volba | Výchozí | Význam |
@@ -1499,6 +1531,8 @@ collective. Střílí se tlačítkem A.
 ./build/hind --instrument-lights --screenshot shot.ppm   # s podsvícenými přístroji, znát v noci (--hud-black: černý HUD)
 ./build/hind --mission SARATT22 --view external --orbit 13,215,-7 --clean-shot --screenshot shot.ppm   # obrázek bez HUD (do menu)
 ./build/hind --top-ten-score 3000 --menu topten --screenshot shot.ppm   # Top Ten s řádkem pro nové skóre
+./build/hind --mission UKRAIC02 --start-air 70 170 --record r.hrp   # let se nahraje do r.hrp (bez otázky po letu)
+./build/hind --replay r.hrp --replay-at 60 --screenshot shot.ppm   # jeho přehrání od první minuty (--menu replays: seznam)
 ./build/hind --virtual-joystick --menu prefs --menu-keys "475,339 frame axis:0:0:0.9 frame" --screenshot shot.ppm   # virtuální knipl a pedály: učení os bez hardwaru
 ./build/hind --mission UKRAIC01 --hour 13   # mise ve 13:00 místo jejího času (Shahedy za dne)
 ./build/hind --mission SARATT21 --intercept 10   # ve vzduchu u prvního Shahedu: dorovná tě za 10 s (150 m vlevo, 60 m pod tebou;
@@ -1584,7 +1618,8 @@ collective. Střílí se tlačítkem A.
 - `src/sim/spotter.*`: Mi-17, který hledá a hlásí drony.
 - `src/net/*`: hra po síti. `link.*` je spojení TCP, které nikdy neblokuje snímek, `mirror.*`
   obsahuje zprávy mezi pilotem a střelcem a stav letu, který se mezi nimi posílá. Jednotky se
-  posílají, jen když se změnily.
+  posílají, jen když se změnily. `replay.*` tyto snímky letu zapíše do souboru a pro přehrávání je
+  čte zpět (každých 10 s klíčový snímek kvůli skokům, ostatní jako rozdíl od předchozího).
 - `src/gamedata/zone.*`: krajina bojových oblastí originálu (`GRIDPOST.BIN`, paleta, letiště,
   objekty `GNDOBJS.BIN` a dráhy podle jejich značení)
 - `src/gamedata/mission.*`: mise originálu (`MISSDATA/*.MIS`, `.TXT`, `.DTA`) a formace

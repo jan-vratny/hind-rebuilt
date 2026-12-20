@@ -156,6 +156,8 @@ const Default kDefaults[] = {
     // The network game on the local network: the pilot's game listens on this port (--host),
     // the gunner's connects to it (--join ADDRESS).
     {"net", "port", "7024"},
+    // Each flight recorded for watching again (net/replay.hpp; the Pilot's Log's replays).
+    {"replay", "record", "1"},
 };
 
 }  // namespace

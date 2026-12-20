@@ -9,6 +9,7 @@
 #include "gamedata/anim.hpp"
 #include "gamedata/mission.hpp"
 #include "net/link.hpp"
+#include "net/replay.hpp"
 #include "render/canvas.hpp"
 #include "gamedata/campaign.hpp"
 #include "platform/config.hpp"
@@ -28,7 +29,7 @@ namespace menu {
 // Log: the Pilot's Log; Award: a promotion's or a medal's picture after a mission logged;
 // Network: the network game's (the games on the local network, hosting one, joining one);
 // Recognition: the library of the units, a turning model each; Prefs: our settings (hind.ini).
-enum class Page { Main, Quick, Flight, World, Missions, Exit, Log, Award, Network, Recognition, Prefs, TopTen, Campaign, Animation };
+enum class Page { Main, Quick, Flight, World, Missions, Exit, Log, Award, Network, Recognition, Prefs, TopTen, Campaign, Animation, Replays };
 
 // What to fly, as chosen.
 struct Choice {
@@ -58,7 +59,7 @@ struct NetChoice {
 
 // Host: open the game (then the missions are chosen as usual); StopHost: close it; Join: join
 // the game chosen (NetChoice).
-enum class FrontResult { None, Fly, Quit, Host, StopHost, Join };
+enum class FrontResult { None, Fly, Quit, Host, StopHost, Join, Replay };
 
 class FrontEnd {
 public:
@@ -94,6 +95,8 @@ public:
   void setHosting(bool on, const std::string& status) { hosting_ = on, hostStatus_ = status; }
   const NetChoice& netChoice() const { return net_; }
   void note(const std::string& text) { note_ = text, noteTime_ = 3.0f; }
+  // The replay chosen in the Pilot's Log to be watched (FrontResult::Replay).
+  const std::string& replayChoice() const { return replayChoice_; }
   // The preferences page's settings: the configuration they change (and save to `path`), told
   // to `changed` (section, key) for what takes effect at once (the window, the sound).
   void setConfig(platform::Config* cfg, const std::string& path, std::function<void(const std::string&, const std::string&)> changed) {
@@ -144,6 +147,9 @@ private:
   int itemAt(glm::vec2 p) const;
 
   void panel(glm::vec2 lo, glm::vec2 hi);
+  // The Pilot's Log's replays (replays/ beside it): the pilot's own, the newest first.
+  void openReplays();
+  void drawReplays();
   void redButton(const Item& it, bool lit = false);
   void drawMissions();
   void drawLog();
@@ -219,6 +225,14 @@ private:
   std::string zone_ = "afghan";
   std::vector<Entry> entries_;
   int selected_ = -1, top_ = 0, textLine_ = 0, textLines_ = 0;
+  struct Replay {
+    std::string path;
+    net::ReplayInfo info;
+  };
+  std::vector<Replay> replays_;
+  int replayRow_ = 0, replayTop_ = 0;
+  bool replayDeleting_ = false;  // Delete pressed once: again deletes it
+  std::string replayChoice_;
 
   glm::vec2 mouseScale_{1.0f}, mouse_{-1.0f};
   int pressed_ = -1;      // held down with the mouse

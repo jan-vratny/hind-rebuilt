@@ -159,4 +159,37 @@ CameraState Camera::look(glm::vec3 eye, glm::vec3 at, const world::Terrain& terr
   return s;
 }
 
+void Flyby::turn(float yaw, float pitch) {
+  yaw_ += yaw;
+  pitch_ = std::clamp(pitch_ + pitch, -0.15f, 1.3f);
+  idle_ = 0.0f;
+}
+
+void Flyby::zoom(float factor) {
+  distance_ = std::clamp(distance_ * factor, 12.0f, 250.0f);
+  idle_ = 0.0f;
+}
+
+CameraState Flyby::step(glm::vec3 target, float dt, const world::Terrain& terrain) {
+  // A jump (the start, the replay sought): there at once.
+  if (!started_ || glm::distance(follow_, target) > 300.0f) follow_ = target, started_ = true;
+  follow_ += (target - follow_) * std::min(1.0f, dt / 0.3f);
+  idle_ += dt;
+  if (idle_ > kIdle) {
+    // By itself (coming in gently after the hand let go): round at about 7 degrees a second,
+    // between 22 and 50 m off, 5 to 30 degrees above.
+    const float in = std::clamp((idle_ - kIdle) / 3.0f, 0.0f, 1.0f) * dt;
+    time_ += in;
+    yaw_ += 0.12f * in;
+    const float wantDistance = 36.0f + 14.0f * std::sin(time_ * 0.11f), wantPitch = 0.3f + 0.22f * std::sin(time_ * 0.07f + 1.0f);
+    distance_ += (wantDistance - distance_) * std::min(1.0f, in * 0.3f);
+    pitch_ += (wantPitch - pitch_) * std::min(1.0f, in * 0.3f);
+  }
+  const glm::vec3 off{std::sin(yaw_) * std::cos(pitch_), std::sin(pitch_), std::cos(yaw_) * std::cos(pitch_)};
+  glm::vec3 eye = follow_ + off * distance_;
+  // Never nearer than 12 m, however far behind it is.
+  if (glm::distance(eye, target) < 12.0f) eye = target + glm::normalize(eye - target + glm::vec3(0.0f, 1e-3f, 0.0f)) * 12.0f;
+  return Camera::look(eye, target, terrain);
+}
+
 }  // namespace render

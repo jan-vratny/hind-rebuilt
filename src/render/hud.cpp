@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <vector>
 
 #include "render/font.hpp"
 #include "render/shaders.hpp"
@@ -74,23 +75,99 @@ void Hud::rect(glm::vec2 a, glm::vec2 b) {
 
 void Hud::text(const std::string& s, glm::vec2 pos, float size, int align) {
   // Pixel font: each glyph pixel a whole number of screen pixels, aligned to the screen grid.
-  float unit = std::max(1.0f, std::round(size / float(kGlyphH)));
+  textUnit(s, pos, std::max(1.0f, std::round(size / float(kGlyphH))), align);
+}
+
+void Hud::textUnit(const std::string& s, glm::vec2 pos, float unit, int align) {
   float advance = unit * (kGlyphW + 1);
   float width = s.empty() ? 0.0f : advance * float(s.size()) - unit;
   if (align == 0) pos.x -= width * 0.5f;
   else if (align > 0) pos.x -= width;
   pos = glm::floor(pos);
+  if (std::abs(unit - std::round(unit)) < 1e-3f) {
+    for (char ch : s) {
+      const GlyphRows& rows = glyphRows(ch);
+      for (int r = 0; r < kGlyphH; ++r)
+        for (int c = 0; c < kGlyphW; ++c) {
+          if (!(rows[size_t(r)] >> (kGlyphW - 1 - c) & 1)) continue;
+          glm::vec2 p = pos + glm::vec2(c, kGlyphH - 1 - r) * unit;
+          rect(p, p + glm::vec2(unit));
+        }
+      pos.x += advance;
+    }
+    return;
+  }
+  // A unit not whole: each screen pixel as bright as the glyph pixels cover it (antialiased,
+  // strokes of an even weight instead of one and two pixels by turns).
+  const int cols = int(std::ceil(width)) + 1, rowsN = int(std::ceil(unit * float(kGlyphH))) + 1;
+  if (cols <= 0 || rowsN <= 0) return;
+  std::vector<float> cover(size_t(cols) * size_t(rowsN), 0.0f);
+  auto add = [&](float x0, float y0) {  // a glyph pixel's square, from the text's corner
+    const float x1 = x0 + unit, y1 = y0 + unit;
+    for (int iy = int(y0); iy < std::min(rowsN, int(std::ceil(y1))); ++iy) {
+      const float cy = std::min(y1, float(iy + 1)) - std::max(y0, float(iy));
+      for (int ix = int(x0); ix < std::min(cols, int(std::ceil(x1))); ++ix)
+        cover[size_t(iy) * size_t(cols) + size_t(ix)] += cy * (std::min(x1, float(ix + 1)) - std::max(x0, float(ix)));
+    }
+  };
+  float x = 0.0f;
   for (char ch : s) {
     const GlyphRows& rows = glyphRows(ch);
-    for (int r = 0; r < kGlyphH; ++r) {
-      for (int c = 0; c < kGlyphW; ++c) {
-        if (!(rows[size_t(r)] >> (kGlyphW - 1 - c) & 1)) continue;
-        glm::vec2 p = pos + glm::vec2(c, kGlyphH - 1 - r) * unit;
-        rect(p, p + glm::vec2(unit));
-      }
-    }
-    pos.x += advance;
+    for (int r = 0; r < kGlyphH; ++r)
+      for (int c = 0; c < kGlyphW; ++c)
+        if (rows[size_t(r)] >> (kGlyphW - 1 - c) & 1) add(x + float(c) * unit, float(kGlyphH - 1 - r) * unit);
+    x += advance;
   }
+  const glm::vec4 ink = color_;
+  for (int iy = 0; iy < rowsN; ++iy)
+    for (int ix = 0; ix < cols; ++ix) {
+      const float a = std::min(1.0f, cover[size_t(iy) * size_t(cols) + size_t(ix)]);
+      if (a < 0.02f) continue;
+      color_ = {glm::vec3(ink), ink.a * a};
+      const glm::vec2 p = pos + glm::vec2(ix, iy);
+      rect(p, p + glm::vec2(1.0f));
+    }
+  color_ = ink;
+}
+
+void Hud::drawReplay(const HudData& d, int w, int h) {
+  // The timeline across the bottom (10..90 %, 40 px of 1080 up: main's mouse takes it there too),
+  // what has been watched brighter, the moments marked, the loop, and the controls above it.
+  const float s = h / 1080.0f, x0 = w * 0.1f, x1 = w * 0.9f, y = 40.0f * s, len = float(std::max(d.replayLength, 0.001));
+  const auto xAt = [&](double t) { return x0 + (x1 - x0) * float(std::clamp(t, 0.0, d.replayLength)) / len; };
+  if (d.loopFrom >= 0.0 && d.loopTo > d.loopFrom) {
+    color_ = {0.3f, 0.6f, 1.0f, 0.35f};
+    rect({xAt(d.loopFrom), y - 9.0f * s}, {xAt(d.loopTo), y + 9.0f * s});
+  }
+  color_ = {0.3f, 1.0f, 0.4f, 0.35f};
+  rect({x0, y - 2.0f * s}, {x1, y + 2.0f * s});
+  color_ = kGreen;
+  rect({x0, y - 2.0f * s}, {xAt(d.replayTime), y + 2.0f * s});
+  // Kills red, launches yellow, hits on us orange, landings blue, the crash white.
+  static const glm::vec4 kMark[6] = {{1, 1, 1, 1}, {1.0f, 0.55f, 0.1f, 1}, {1.0f, 0.25f, 0.2f, 1}, {1.0f, 0.9f, 0.3f, 1}, {0.4f, 0.7f, 1.0f, 1}, {1, 1, 1, 1}};
+  for (const auto& m : d.replayMarks) {
+    color_ = kMark[std::clamp(m.second, 0, 5)];
+    const float x = xAt(m.first);
+    rect({x - 1.5f * s, y + 4.0f * s}, {x + 1.5f * s, y + 14.0f * s});
+  }
+  color_ = kGreen;
+  const float cx = xAt(d.replayTime);
+  rect({cx - 2.0f * s, y - 10.0f * s}, {cx + 2.0f * s, y + 10.0f * s});
+  const auto mmss = [](double t) {
+    char b[16];
+    const int v = int(t);
+    std::snprintf(b, sizeof b, "%02d:%02d", v / 60, v % 60);
+    return std::string(b);
+  };
+  char speed[16];
+  std::snprintf(speed, sizeof speed, d.replaySpeed < 1.0f ? "X%.2g" : "X%.0f", double(d.replaySpeed));
+  std::string state = mmss(d.replayTime) + " / " + mmss(d.replayLength) + "   " + speed;
+  if (d.replayPaused) state += d.replayTime >= d.replayLength - 0.01 ? "   END" : "   PAUSED";
+  text(state, {x0, y + 24.0f * s}, 20.0f * s, -1);
+  text("REPLAY: " + d.replayTitle, {x1, y + 24.0f * s}, 20.0f * s, 1);
+  color_ = {0.3f, 1.0f, 0.4f, 0.6f};
+  text("SPACE PAUSE   ARROWS 10 S (SHIFT 1 MIN)   +/- SPEED   [ ] LOOP   D OR F6 DRONE CAMERA   ESC END", {w * 0.5f, y - 30.0f * s}, 14.0f * s, 0);
+  color_ = kGreen;
 }
 
 void Hud::drawDroneView(const HudData& d, int w, int h) {
@@ -298,9 +375,12 @@ void Hud::draw(const HudData& d, int w, int h) {
   color_ = kGreen;
   const glm::vec4& r = d.displayRect;
   if (r.z > r.x && !d.displayText.empty()) {
-    // Two lines of letters a quarter of the display high; words wrap onto the second line.
-    const float size = (r.w - r.y) * 0.225f;
-    const size_t perLine = std::max<size_t>(1, size_t((r.z - r.x) * 0.92f / (size * 5.5f / 6.0f)));
+    // Two lines of letters about a quarter of the display high whatever the window's size (the
+    // font's pixels not whole screen pixels, antialiased); words wrap onto the second line.
+    const float height = r.w - r.y, width = (r.z - r.x) * 0.92f;
+    const float unit = std::max(1.0f, height * 0.225f / float(kGlyphH));
+    const float size = unit * float(kGlyphH), advance = unit * float(kGlyphW + 1);
+    const size_t perLine = std::max<size_t>(1, size_t((width + unit) / advance));
     // Each '\n'-separated part starts a line; at most the last two lines are shown. The Hip's
     // call ("HIP: ...", the upper line while its drone flies) is not wrapped nor pushed off: its
     // letters are made smaller to fit.
@@ -334,9 +414,10 @@ void Hud::draw(const HudData& d, int w, int h) {
     for (size_t i = 0; i < lines.size(); ++i) {
       const bool fit = !hip.empty() && i == 0;
       std::string line = fit ? lines[i] : lines[i].substr(0, perLine);
-      const float sz = fit ? size * std::min(1.0f, float(perLine) / float(std::max<size_t>(1, line.size()))) : size;
+      const float u = fit ? std::min(unit, width / (float(line.size()) * float(kGlyphW + 1) - 1.0f)) : unit;
+      const float sz = u * float(kGlyphH);
       float y = mid - size * 0.5f + (float(lines.size()) - 1.0f) * gap * 0.5f - float(i) * gap + (size - sz) * 0.5f;
-      text(line, {(r.x + r.z) * 0.5f, y}, sz, 0);
+      textUnit(line, {(r.x + r.z) * 0.5f, y}, u, 0);
     }
   }
   if (d.dim > 0.0f) {
@@ -348,6 +429,7 @@ void Hud::draw(const HudData& d, int w, int h) {
   if (!d.message.empty()) text(d.message, {w * 0.5f, h - 120.0f * s}, 30.0f * s, 0);
   if (d.score && d.page.empty()) text("SCORE " + std::to_string(*d.score), {w - 30.0f * s, h - 50.0f * s}, 26.0f * s, 1);
   if (d.timeScale > 1 && d.page.empty()) text("TIME X" + std::to_string(d.timeScale), {w * 0.5f, h - 160.0f * s}, 26.0f * s, 0);
+  if (d.replay) drawReplay(d, w, h);
   if (!d.page.empty()) drawPage(d.page, w, h);
 
   if (verts_.empty()) return;

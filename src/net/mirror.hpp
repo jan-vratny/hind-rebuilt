@@ -162,7 +162,7 @@ struct Frame {
 class Mirror {
 public:
   // A new flight: the units go in full again.
-  void reset() { sent_.clear(); }
+  void reset() { sent_.clear(), mines_ = size_t(-1); }
   // A snapshot; the units only when they changed since the last one sent.
   void write(Writer& w, uint32_t generation, const World& world, const Frame& frame, const Events& events);
   // Reads one into the gunner's game (false: damaged, nothing to rely on).

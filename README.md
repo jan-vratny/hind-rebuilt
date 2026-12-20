@@ -31,6 +31,7 @@ and additions are on the way.
   - [Troop drop and evacuation](#troop-drop-and-evacuation)
   - [The enemy fires](#the-enemy-fires)
 - [Pilot's Log](#pilots-log)
+  - [Replays](#replays)
 - [Network play (pilot and gunner)](#network-play-pilot-and-gunner)
   - [From the menu: Flight → Network](#from-the-menu-flight--network)
   - [Messages](#messages)
@@ -889,6 +890,32 @@ Differences from the original that we will still compare: the original has users
 pilots each (here one list) and capture (POW) after leaving a mission over enemy territory. We
 also do not know exactly which missions count towards the rank.
 
+### Replays
+
+Every flight is recorded from take-off on (as the network game's gunner sees it: the helicopter,
+the weapons, the units, the enemy's fire, the sounds), about 0.4 MB a minute; writing it costs
+next to nothing. After the flight the game asks "SAVE THE REPLAY IN THE PILOT'S LOG? Y / N":
+Y (Enter) keeps it in `replays/` next to `hind.ini`, N (Esc) lets it go. A flight restarted
+(Retry, Backspace) starts a new recording; only the last flight is asked about. `[replay] record = 0`
+in `hind.ini` turns recording off.
+
+The Replays button (P) on the Pilot's Log page lists the selected pilot's replays, the newest
+first: Enter, a double click or Play watches one, Delete (twice) deletes it.
+
+Watching, the camera drone flies round the Hind by itself, nearer and further, higher and lower;
+the mouse (left button) or Alt + arrows turn it, the wheel or . and , bring it nearer or further,
+and five seconds after the last touch it flies on by itself. D or F6 brings it back from the other
+views (F2 the pilot's seat, F3 the gunner's, the external views as in the game; F6 again: the
+game's own external view). The Hind does not answer to the controls while watching.
+- **Space** (P): pause, play.
+- **← / →:** 10 s back or forth, with Shift a minute; Home the start, End the end.
+- **+ / −:** speed ×¼, ×½, ×1, ×2, ×4, ×8 (other than ×1 without the cockpit and radio sounds).
+- **[ and ]:** the start and end of a passage played round and round (] alone: the last 10 s);
+  \ cancels it.
+- **The timeline** at the bottom: a click or dragging jumps there. Its marks: launches yellow,
+  kills orange, hits on us red, landings blue, the crash white.
+- **Esc:** back to the list.
+
 ## Network play (pilot and gunner)
 
 ### From the menu: Flight → Network
@@ -1537,6 +1564,12 @@ The payload screen overwrites the values at every takeoff.
 | `name` | (pilot from the log) | your name in network play |
 | `game` | (name + 's game) | the name of the game you host |
 
+**[replay]**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `record` | 1 | each flight is recorded; afterwards the game asks whether to keep it in the Pilot's Log (0: not recorded) |
+
 **[data]**
 
 | Option | Default | Meaning |
@@ -1611,6 +1644,8 @@ collective. Fire with the A button.
 ./build/hind --instrument-lights --screenshot shot.ppm   # with the instruments lit, visible at night (--hud-black: black HUD)
 ./build/hind --mission SARATT22 --view external --orbit 13,215,-7 --clean-shot --screenshot shot.ppm   # a picture without the HUD (for the menu)
 ./build/hind --top-ten-score 3000 --menu topten --screenshot shot.ppm   # Top Ten with a row for a new score
+./build/hind --mission UKRAIC02 --start-air 70 170 --record r.hrp   # the flight recorded into r.hrp (no question after it)
+./build/hind --replay r.hrp --replay-at 60 --screenshot shot.ppm   # watching it, from a minute in (--menu replays: the list)
 ./build/hind --virtual-joystick --menu prefs --menu-keys "475,339 frame axis:0:0:0.9 frame" --screenshot shot.ppm   # a virtual stick and pedals: learning the axes without hardware
 ./build/hind --mission UKRAIC01 --hour 13   # the mission at 13:00 instead of its time (Shaheds by day)
 ./build/hind --mission SARATT21 --intercept 10   # in the air by the first Shahed: it draws level in 10 s (150 m left, 60 m below you;
@@ -1702,7 +1737,9 @@ collective. Fire with the A button.
 - `src/sim/spotter.*`: the Mi-17 that searches for and reports drones.
 - `src/net/*`: network play. `link.*` is a TCP connection that never blocks a frame, `mirror.*`
   has the messages between the pilot and the gunner and the flight's state sent between them.
-  Units are sent only when they have changed.
+  Units are sent only when they have changed. `replay.*` writes those snapshots of a flight into a
+  file and reads them back for watching (a key snapshot every 10 s for jumping, the rest as the
+  difference from the one before).
 - `src/gamedata/zone.*`: the original's war zone landscapes (`GRIDPOST.BIN`, palette, airfields,
   `GNDOBJS.BIN` objects and runways by their markings)
 - `src/gamedata/mission.*`: the original's missions (`MISSDATA/*.MIS`, `.TXT`, `.DTA`) and the
