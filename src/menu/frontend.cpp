@@ -1440,7 +1440,7 @@ void FrontEnd::startLearning() {
   learnMap_ = platform::joy::load(*cfg_);
   learnTaken_.clear();
   learnStep_ = 0;
-  learner_.start(joys_);
+  learner_.begin(joys_);
 }
 
 void FrontEnd::learn() {

@@ -46,6 +46,7 @@ bývalých českých Hindů. Vznikají další úpravy a doplňky.
   - [Letové modely](#letové-modely)
 - [HUD v navigačním režimu](#hud-v-navigačním-režimu)
 - [HUD ve zbraňovém režimu](#hud-ve-zbraňovém-režimu)
+- [3D televize](#3d-televize)
 - [Konfigurace](#konfigurace)
 - [Vývojářské volby](#vývojářské-volby)
 - [Struktura](#struktura)
@@ -861,12 +862,16 @@ každá hra v místní síti i na stejném počítači), pro jistotu také broad
 Když hra jednoho hráče druhou nevidí, nebo se připojení zasekne na „WAITING FOR THE PILOT'S
 GAME“ (po chvíli se objeví „NO ANSWER: A FIREWALL…“), blokuje je firewall na počítači, který
 nic nedostává. Ve Windows je potřeba hře povolit aspoň soukromé sítě (viz [Pro Windows](#pro-windows)).
-Na Linuxu s ufw (Ubuntu, Mint) se porty otevřou pro místní síť takto (adresu sítě uprav podle své):
+Na Linuxu s ufw (Ubuntu, Mint) se porty otevřou pro síťové rozhraní takto (`wlp2s0` nahraď
+svým, názvy vypíše `ip -br addr`):
 
 ```sh
-sudo ufw allow from 192.168.1.0/24 to any port 7024 proto udp
-sudo ufw allow from 192.168.1.0/24 to any port 7024:7033 proto tcp
+sudo ufw allow in on wlp2s0 to any port 7024 proto udp
+sudo ufw allow in on wlp2s0 to any port 7024:7033 proto tcp
 ```
+
+Když hraješ přes Wi-Fi i přes kabel, přidej oba řádky pro každé rozhraní. Pravidla nezávisí na
+adresách, takže platí i po přechodu do jiné sítě, ovšem v každé, ke které se tím rozhraním připojíš.
 
 S firewalld (Fedora) `sudo firewall-cmd --permanent --add-port=7024/udp --add-port=7024-7033/tcp`
 a `sudo firewall-cmd --reload`.
@@ -1204,6 +1209,8 @@ Mise je splněná, když dosedneš vcelku a motory byly odpojené aspoň od 100 
 | Backspace, Ctrl+R | návrat na začátek (letiště) |
 | D | dveře nákladového prostoru otevřít / zavřít (výsadek a evakuace). S dveřními kulomety ve vzduchu místo toho dveřní střelci střílí sami (free fire, výchozí), nebo drží palbu (hold fire): jejich kulomety pak střílí jen z ruky, ve F4 nebo střelec po síti. U dveří je stav vidět vedle nábojů („HOLD FIRE“) |
 | F11 | celá obrazovka |
+| Ctrl+F11 | obraz pro 3D televizi: vypnuto → vedle sebe (SBS) → nad sebou (TAB) |
+| Ctrl+PageUp / PageDown, Ctrl+Home | ve 3D: větší / menší hloubka, prohodit oči |
 | F1 | snímek obrazovky: uloží se jako BMP do složky obrázků, do `Hind` (na Linuxu `~/Obrázky/Hind` nebo `~/Pictures/Hind`, ve Windows `Obrázky\Hind` v profilu uživatele; jinam ho pošle volba `screenshots` v `[data]`). Hra krátce napíše SCREENSHOT SAVED |
 | Ctrl+J | joystick zap/vyp |
 | Alt+J | rekalibrace středu joysticku |
@@ -1327,6 +1334,20 @@ Podle manuálu originálu (obr. 5.3 a 8.0) a jeho screenshotů:
   držet, puma odpadne, když odpočet dojde na nulu;
 - u 9M114 odpočet do zásahu.
 
+## 3D televize
+
+Hra umí nakreslit obraz pro každé oko a poslat oba běžným HDMI v jednom obraze 1920×1080:
+
+1. Televizi nastavte jako displej 1920×1080, 60 Hz a vypněte na ní ořez okrajů (overscan).
+2. Spusťte hru s `--fullscreen --stereo tab` nebo `--stereo sbs`, případně v ní stiskněte Ctrl+F11.
+   TAB se hodí pro pasivní televize (lehké brýle bez baterie), SBS pro aktivní (brýle s baterií).
+3. Ovladačem přepněte televizi do stejného 3D formátu a nasaďte si brýle.
+4. Hloubku nastavte klávesami Ctrl+PageUp / PageDown. Když to bolí nebo blízké věci vypadají daleko, prohoďte oči (Ctrl+Home).
+
+Kabina je plochý obrázek v rovině obrazovky a svět je za ní; HUD leží stejně daleko jako cíle.
+Menu a plánování jsou ploché. Klávesy platí jen do konce běhu: řádky pro `hind.ini` vypíše konzole.
+Scéna se kreslí dvakrát, takže hra potřebuje výkonnější grafiku.
+
 ## Konfigurace
 
 Při prvním spuštění se vytvoří `~/.config/hind/hind.ini` (pokud v aktuálním adresáři existuje
@@ -1343,6 +1364,9 @@ Komentáře začínají `;` nebo `#`.
 | `display` | (prázdné) | monitor pro okno: `left` / `right` = krajní vlevo / vpravo, číslo = displej SDL, prázdné = podle systému |
 | `vsync` | 1 | synchronizace se snímkovou frekvencí monitoru |
 | `msaa` | 4 | vyhlazování hran (počet vzorků, 0 = vypnuto) |
+| `stereo` | off | obraz pro 3D televizi: `sbs` = vedle sebe, `tab` = nad sebou (viz „3D televize“ výše) |
+| `stereo_depth` | 2.5 | hloubka: jak daleko od sebe vidí obě oči nejvzdálenější věci, % šířky obrazu (0–5) |
+| `stereo_swap` | 0 | 1 = prohozené oči |
 | `fov` | 65 | svislé zorné pole ve stupních |
 | `view_distance` | 16000 | dohlednost v metrech, dál je mlha |
 | `ui_scale` | 2 | plánování mise: kolik pixelů okna má pixel originálu (0 = podle okna) |
@@ -1514,6 +1538,15 @@ Starší `hind.ini` s číslem mise (`afghan = 5`) pokračuje od úrovně té mi
 Osy se nejsnáz nastaví v Preferences (učení os pohybem). Dvě stejná zařízení se rozliší
 příponou „#2“.
 
+Pedály bez tlačítek (třeba Thrustmaster T-Rudder) má Linux za akcelerometr. Hra je najde i tak,
+jen musí být zapojené před jejím spuštěním. Aby šly připojit kdykoli (a viděly je i jiné hry), dej
+do `/etc/udev/rules.d/69-hind-pedals.rules` toto pravidlo pro udev (čísla jsou ta, která ukáže
+`lsusb`; tady pro T-Rudder), spusť `sudo udevadm control --reload` a pedály znovu zapoj:
+
+```
+SUBSYSTEM=="input", ATTRS{idVendor}=="044f", ATTRS{idProduct}=="b679", ENV{ID_INPUT_ACCELEROMETER}="", ENV{ID_INPUT_JOYSTICK}="1"
+```
+
 Při startu se do konzole vypíšou nalezené ovladače a jejich osy. Gamepad s mapováním SDL se
 (dokud v Preferences nenastavíš osy) ovládá takto: levá páčka je cyklika, pravá páčka X jsou pedály, spouště a pravá páčka Y mění
 collective. Střílí se tlačítkem A.
@@ -1639,6 +1672,7 @@ collective. Střílí se tlačítkem A.
   originálu
 - `src/gamedata/picture.*`: čtení obrázků originálu (IFF PBM z Deluxe Paintu, `*.LBM`), palet
   (`*.RGB`) a malých obrázků bez hlavičky (`*.640`).
+- `src/render/stereo.*`: obrazy obou očí pro 3D televizi (SBS, TAB)
 - `src/render/overlay.*`: kokpity z originální hry (`COCKPITS/PILOT.LBM`, `GUNNER.LBM`) přes 3D
   svět. Každý obrázek je panorama 1920×480 ze tří pohledů: doleva, dopředu a doprava. Okna
   mají barvu s indexem 0 a jsou průhledná. Při rozhlížení do stran se obrázek posouvá jako

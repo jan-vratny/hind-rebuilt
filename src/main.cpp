@@ -52,6 +52,7 @@
 #include "render/overlay.hpp"
 #include "render/shaders.hpp"
 #include "render/sky.hpp"
+#include "render/stereo.hpp"
 #include "render/terrain_renderer.hpp"
 #include "render/vehicles.hpp"
 #include "sim/aircombat.hpp"
@@ -126,6 +127,7 @@ void usage() {
       "  --width N --height N     window size\n"
       "  --fullscreen | --windowed\n"
       "  --display N|left|right   monitor to open on (SDL display number or the outermost one)\n"
+      "  --stereo sbs|tab|off     picture for a 3D television, side by side or top and bottom (Ctrl+F11 changes it)\n"
       "  --model novice|stable|realistic\n"
       "  --config PATH            configuration file (default ~/.config/hind/hind.ini)\n"
       "  --no-crash               ignore crashes\n"
@@ -895,6 +897,7 @@ int main(int argc, char** argv) {
     else if (a == "--fullscreen") cfg.set("video", "fullscreen", "1");
     else if (a == "--windowed") cfg.set("video", "fullscreen", "0");
     else if (a == "--display") cfg.set("video", "display", next());
+    else if (a == "--stereo") cfg.set("video", "stereo", next());
     else if (a == "--model") cfg.set("flight", "model", next());
     else if (a == "--no-crash") cfg.set("flight", "no_crash", "1");
     else if (a == "--config") ++i;
@@ -997,6 +1000,7 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  platform::joy::addOverlooked();
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER) != 0) {
     std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
     return 1;
@@ -1103,6 +1107,49 @@ int main(int argc, char** argv) {
     std::printf("OpenGL %s on %s, antialiasing %dx (asked %dx)\n", glGetString(GL_VERSION), glGetString(GL_RENDERER), int(samples), std::max(msaa, 0));
   }
   {  // GL objects below must be destroyed before the context.
+
+  // A 3D television's picture: Ctrl+F11 changes its format, Ctrl+PageUp / PageDown the depth,
+  // Ctrl+Home swaps the eyes (for this run; the console says what to put into hind.ini).
+  render::Stereo stereo;
+  stereo.mode = render::Stereo::parse(cfg.getString("video", "stereo", "off"));
+  stereo.depth = std::clamp(cfg.getFloat("video", "stereo_depth", 2.5f), 0.0f, render::Stereo::kMaxDepth);
+  stereo.swapped = cfg.getBool("video", "stereo_swap", false);
+  stereo.samples = msaa;
+  std::string stereoSays;  // what the key did, for the HUD
+  const auto stereoKey = [&](const SDL_Event& e) {
+    using Mode = render::Stereo::Mode;
+    if (e.type != SDL_KEYDOWN || !(e.key.keysym.mod & KMOD_CTRL)) return false;
+    const SDL_Scancode sc = e.key.keysym.scancode;
+    if (sc == SDL_SCANCODE_F11) {
+      if (e.key.repeat) return true;
+      stereo.mode = stereo.mode == Mode::Off ? Mode::SideBySide : stereo.mode == Mode::SideBySide ? Mode::TopAndBottom : Mode::Off;
+      if (!stereo.on()) SDL_ShowCursor(SDL_ENABLE);
+      stereoSays = stereo.mode == Mode::SideBySide ? "3D SIDE BY SIDE" : stereo.on() ? "3D TOP AND BOTTOM" : "3D OFF";
+    } else if (stereo.on() && (sc == SDL_SCANCODE_PAGEUP || sc == SDL_SCANCODE_PAGEDOWN)) {
+      stereo.depth = std::clamp(stereo.depth + (sc == SDL_SCANCODE_PAGEUP ? 0.5f : -0.5f), 0.0f, render::Stereo::kMaxDepth);
+      char buf[32];
+      std::snprintf(buf, sizeof buf, "3D DEPTH %.1f", stereo.depth);
+      stereoSays = buf;
+    } else if (stereo.on() && sc == SDL_SCANCODE_HOME) {
+      if (e.key.repeat) return true;
+      stereo.swapped = !stereo.swapped;
+      stereoSays = stereo.swapped ? "3D EYES SWAPPED" : "3D EYES NORMAL";
+    } else {
+      return false;
+    }
+    std::printf("3D television: [video] stereo = %s, stereo_depth = %.1f, stereo_swap = %d\n", render::Stereo::name(stereo.mode), stereo.depth, int(stereo.swapped));
+    std::fflush(stdout);
+    return true;
+  };
+  // Where the mouse is in the eyes' pictures (pixels), out of the window negative: the system's
+  // own cursor would be in one half only.
+  const auto stereoMouse = [&](int dw, int dh) {
+    if (SDL_GetMouseFocus() != window) return glm::vec2(-1.0f);
+    int x, y, winW, winH;
+    SDL_GetMouseState(&x, &y);
+    SDL_GetWindowSize(window, &winW, &winH);
+    return glm::vec2(x, y) * glm::vec2(dw, dh) / glm::vec2(std::max(winW, 1), std::max(winH, 1));
+  };
 
   std::string originalDir = gamedata::findOriginalDir(cfg.getString("data", "original_dir", ""));
   // The first start (or --setup): where the original's data are, as without them the game
@@ -1417,6 +1464,7 @@ int main(int argc, char** argv) {
       SDL_Event e;
       while (r == menu::FrontResult::None && SDL_PollEvent(&e)) {
         if (e.type == SDL_QUIT) return false;
+        if (stereoKey(e)) continue;
         if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.scancode == SDL_SCANCODE_F11) {
           fullscreen = !fullscreen;
           SDL_SetWindowFullscreen(window, fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
@@ -1462,7 +1510,9 @@ int main(int argc, char** argv) {
         dw = ww, dh = wh;
       }
       front.setMouseScale(shotFbo || winW <= 0 ? glm::vec2(1.0f) : glm::vec2(float(dw) / float(winW), float(dh) / float(winH)));
+      stereo.begin(0, dw, dh);
       front.draw(dw, dh);
+      stereo.present(shotFbo, dw, dh, true, stereoMouse(dw, dh));
       if (frames == 0 && !menuKeys.empty()) script = scriptedEvents(menuKeys, [&](glm::vec2 p) { return front.windowPoint(p); });
       // (The network page's shot once the games on the network have been heard.)
       if (shotFbo && frames >= 30 && (front.page() != menu::Page::Network || SDL_GetTicks64() - menuStart > 1500)) {
@@ -1520,6 +1570,7 @@ int main(int argc, char** argv) {
       SDL_Event e;
       while (SDL_PollEvent(&e)) {
         if (e.type == SDL_QUIT || (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE)) return false;
+        if (stereoKey(e)) continue;
         if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.scancode == SDL_SCANCODE_F11) {
           fullscreen = !fullscreen;
           SDL_SetWindowFullscreen(window, fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
@@ -1572,6 +1623,7 @@ int main(int argc, char** argv) {
       SDL_GL_GetDrawableSize(window, &dw, &dh);
       glBindFramebuffer(GL_FRAMEBUFFER, 0);
       glViewport(0, 0, dw, dh);
+      stereo.begin(0, dw, dh);
       glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
       glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
       if (waitHudReady) {
@@ -1583,6 +1635,7 @@ int main(int argc, char** argv) {
         hd.page.push_back("1: GUNNER'S COCKPIT   2: LEFT DOOR   3: RIGHT DOOR   4: A HIND OF YOUR OWN");
         waitHud.draw(hd, dw, dh);
       }
+      stereo.present(0, dw, dh, true);
       SDL_GL_SwapWindow(window);
       if (frames > 0 && !SDL_GL_GetSwapInterval()) SDL_Delay(15);
     }
@@ -2674,6 +2727,10 @@ int main(int argc, char** argv) {
     }
     while (SDL_PollEvent(&e)) {
       if (e.type == SDL_QUIT) running = false, quitAll = true;
+      if (stereoKey(e)) {
+        heli.setMessage(stereoSays, 2.0f);
+        continue;
+      }
       if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.scancode == SDL_SCANCODE_F11) {
         fullscreen = !fullscreen;
         SDL_SetWindowFullscreen(window, fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
@@ -4176,6 +4233,7 @@ int main(int argc, char** argv) {
         glBindFramebuffer(GL_FRAMEBUFFER, GLuint(drawn));
         glViewport(0, 0, dw, dh);
       }
+      stereo.begin(0, dw, dh);
       planner.draw(dw, dh, frameDt);
     } else {
       glViewport(0, 0, dw, dh);
@@ -4388,900 +4446,927 @@ int main(int argc, char** argv) {
       heard.earRight = glm::vec3(glm::inverse(cs.view)[0]);
       heard.inside = cockpit;
 
-      glClearColor(pal.horizon.r, pal.horizon.g, pal.horizon.b, 1.0f);
-      glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      // Once, or for a 3D television once for each eye. The screen's plane lies where the cockpit's
+      // picture is (the eyes then about as far apart as ours), at a door or in the bowman's hands
+      // nearer, outside at what is looked at.
+      const float screenPlane = [&] {
+        switch (camera.mode) {
+          case render::ViewMode::Pilot:
+          case render::ViewMode::Gunner:
+          case render::ViewMode::Drone: return 1.15f;
+          case render::ViewMode::Door: return 0.6f;
+          case render::ViewMode::Bowman:
+            if (!bowOrbit && !bowArrow) return 0.6f;
+            return std::clamp(glm::distance(cs.eye, bowArrow ? bowArrowAt : bowman.pos), 2.0f, 60.0f);
+          case render::ViewMode::Weapon: return std::clamp(glm::distance(cs.eye, weaponSeen ? weaponAt : pos), 2.0f, 60.0f);
+          case render::ViewMode::Target: return 25.0f;
+          case render::ViewMode::Watch: return std::clamp(camera.distance(), 2.0f, 60.0f);
+          default: return std::clamp(glm::distance(cs.eye, watchedHind ? watchedHind->pos : pos), 2.0f, 60.0f);
+        }
+      }();
+      const float feedTime = float(SDL_GetTicks64() % 600000) / 1000.0f;  // (the same for both eyes)
+      for (int eye = 0; eye < stereo.eyes(); ++eye) {
+        stereo.begin(eye, dw, dh);
+        glClearColor(pal.horizon.r, pal.horizon.g, pal.horizon.b, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-      // Pass 1: the world, with a near plane far enough out for good depth precision.
-      glm::mat4 projWorld = glm::perspective(fov, aspect, 1.5f, viewDistance * 1.15f);
-      glm::mat4 vpWorld = projWorld * cs.view;
-      sky.draw(vpWorld, pal, clockHour, float(dh) / 1080.0f);
-      scene.use();
-      scene.set("uViewProj", vpWorld);
-      scene.set("uSunDir", pal.sunDir);
-      scene.set("uFogColor", pal.horizon);
-      scene.set("uFogDist", std::min(viewDistance * 0.75f, pal.fogDist));
-      scene.set("uLight", pal.light);
-      scene.set("uAmbient", pal.ambient);
-      scene.set("uDiffuse", pal.diffuse);
-      scene.set("uCamPos", cs.eye);
-      terrainRenderer.draw(scene, cs.eye, vpWorld, firstFrame);
-      firstFrame = false;
-      vehicles.draw(scene, targets, cs.eye, viewDistance, float(simTime), ukrainianLivery, &terrain);
-      // What our AI Hinds carry (sim::WingArms) under their wings, as on ours: flying, their centre
-      // is where ours has it (the original's wings higher on its longer gear); parked, their
-      // wheels stand at 0.
-      for (const sim::WingArms::Stores& ws : wingStores()) {
-        if (ws.index < 0 || size_t(ws.index) >= targets.list.size()) continue;
-        const sim::Vehicle& v = targets.list[size_t(ws.index)];
-        if (v.destroyed || v.aboard || glm::distance(v.pos, cs.eye) > 3000.0f) continue;
-        const bool flying = (v.moving() && v.delay <= 0.0f && glm::length(v.vel) > 1.0f) || v.hover;
-        const float lift = (meshes.original ? render::kOriginalMi24Lift : 0.0f) + (flying ? 0.0f : sim::Helicopter::kRestHeight);
-        scene.set("uModel", glm::translate(v.toWorld(), glm::vec3(0.0f, lift, 0.0f)));
-        meshes.drawStores(ws);
-      }
-      scene.set("uModel", glm::mat4(1.0f));
-      {
-        // The men on foot, and the lone bowmen about (his own game draws not him) with their
-        // arrows in the air.
-        const std::vector<sim::Walker>& men = troops.walkers();
-        std::vector<net::BowmanPose> bowmen = joining ? netFrame.bowmen : std::vector<net::BowmanPose>();
-        if (!joining)
-          for (const auto& p : peers)
-            if (p->bowman() && p->onFoot && p->link.open()) bowmen.push_back(p->pose);
-        if (bowmanGame) bowmen.push_back(net::BowmanPose::of(bowman));  // (last: his arrow only)
-        render::MeshBuilder ab;
-        for (size_t k = 0; k < bowmen.size(); ++k) {
-          const net::BowmanPose& b = bowmen[k];
-          // (Dead, on his back.)
-          const glm::mat4 lying = b.dead ? glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.15f, 0.0f)) * glm::rotate(glm::mat4(1.0f), 1.5708f, glm::vec3(1, 0, 0))
-                                         : glm::mat4(1.0f);
-          if (!(bowmanGame && !bowOrbit && !bowArrow && k + 1 == bowmen.size()))
-            render::buildBowmanFigure(ab, glm::translate(glm::mat4(1.0f), b.pos) * glm::rotate(glm::mat4(1.0f), -b.yaw, glm::vec3(0, 1, 0)) * lying,
-                                      b.stride, b.walking && !b.dead ? 1.0f : 0.0f, b.dead ? 0.0f : b.draw, b.dead ? 0.0f : b.pitch, b.weapon);
-          if (!b.flying || glm::length(b.arrowVel) < 1.0f) continue;
-          const glm::vec3 f = glm::normalize(b.arrowVel);
-          const glm::vec3 r = glm::normalize(glm::cross(f, std::fabs(f.y) < 0.98f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0)));
-          render::buildArrow(ab, glm::mat4(glm::vec4(r, 0.0f), glm::vec4(glm::cross(r, f), 0.0f), glm::vec4(-f, 0.0f), glm::vec4(b.arrowPos, 1.0f)));
+        // Pass 1: the world, with a near plane far enough out for good depth precision.
+        const glm::mat4 projWorld = stereo.projection(glm::perspective(fov, aspect, 1.5f, viewDistance * 1.15f), eye);
+        const glm::mat4 eyeView = stereo.view(cs.view, projWorld, eye, screenPlane);
+        const glm::mat4 vpWorld = projWorld * eyeView;
+        sky.draw(vpWorld, pal, clockHour, float(dh) / 1080.0f);
+        scene.use();
+        scene.set("uViewProj", vpWorld);
+        scene.set("uSunDir", pal.sunDir);
+        scene.set("uFogColor", pal.horizon);
+        scene.set("uFogDist", std::min(viewDistance * 0.75f, pal.fogDist));
+        scene.set("uLight", pal.light);
+        scene.set("uAmbient", pal.ambient);
+        scene.set("uDiffuse", pal.diffuse);
+        scene.set("uCamPos", cs.eye);
+        terrainRenderer.draw(scene, cs.eye, vpWorld, firstFrame);
+        firstFrame = false;
+        vehicles.draw(scene, targets, cs.eye, viewDistance, float(simTime), ukrainianLivery, &terrain);
+        // What our AI Hinds carry (sim::WingArms) under their wings, as on ours: flying, their centre
+        // is where ours has it (the original's wings higher on its longer gear); parked, their
+        // wheels stand at 0.
+        for (const sim::WingArms::Stores& ws : wingStores()) {
+          if (ws.index < 0 || size_t(ws.index) >= targets.list.size()) continue;
+          const sim::Vehicle& v = targets.list[size_t(ws.index)];
+          if (v.destroyed || v.aboard || glm::distance(v.pos, cs.eye) > 3000.0f) continue;
+          const bool flying = (v.moving() && v.delay <= 0.0f && glm::length(v.vel) > 1.0f) || v.hover;
+          const float lift = (meshes.original ? render::kOriginalMi24Lift : 0.0f) + (flying ? 0.0f : sim::Helicopter::kRestHeight);
+          scene.set("uModel", glm::translate(v.toWorld(), glm::vec3(0.0f, lift, 0.0f)));
+          meshes.drawStores(ws);
         }
-        figures.draw(scene, men);
-        if (!ab.verts.empty()) {
-          meshes.arrows.upload(ab.verts);
-          scene.set("uModel", glm::mat4(1.0f));
-          meshes.arrows.draw();
-        }
-      }
-      // The network game's other Hinds: the wingmen's in the host's game; the host's and the
-      // other wingmen's in a wingman's; the wingmen's to a crew. Their stores when we know them.
-      std::vector<std::pair<const sim::Helicopter*, const sim::Weapons*>> otherHinds;
-      for (const auto& w : wings)
-        if (w->flying) otherHinds.push_back({&w->heli, &w->weapons});
-      if (peerFlying) otherHinds.push_back({&peerHeli, &peerWeapons});
-      if (bowmanGame) otherHinds.push_back({&heli, &weapons});  // the host's Hind, far off among the rest
-      for (const auto& h : otherHelis) otherHinds.push_back({h.get(), nullptr});
-      for (const auto& [hp, hw] : otherHinds) {
-        if (hp->crashed) continue;
-        const sim::Helicopter& h = *hp;
-        const glm::mat4 m = glm::translate(glm::mat4(1.0f), h.pos) * glm::mat4_cast(h.orient);
-        scene.set("uModel", m);
-        // Every Hind of the game is armed as the host's: door guns in open doors, their gunners
-        // where we know where they aim (else straight out).
-        const sim::Loadout& lo = hw ? hw->loadout() : weapons.loadout();
-        const bool gunsOut = lo.doorGun[0] || lo.doorGun[1];
-        if (meshes.original) {
-          glEnable(GL_CULL_FACE);
-          scene.set("uLivery", ukrainianLivery ? 1.0f : 0.0f);
-          (h.gearPos > 0.5f ? meshes.origGearDown : meshes.origGearUp).draw();
-          (gunsOut ? meshes.origDoorsOpen : meshes.origDoorsShut).draw();
-          (gunsOut ? meshes.origBodyOpen : meshes.origBody).draw();
-          meshes.origTurret.draw();
-          scene.set("uLivery", 0.0f);
-          if (gunsOut) {
-            meshes.origCabin.draw();
-            for (int side = 0; side < 2; ++side)
-              if (lo.doorGun[side]) meshes.origGunner[side].draw();
-          }
-          glDisable(GL_CULL_FACE);
-          scene.set("uModel", glm::translate(m, glm::vec3(0.0f, render::kOriginalMi24Lift, 0.0f)));
-        } else {
-          meshes.exterior.draw();
-          meshes.chinGun.draw();
-          if (h.gearPos > 0.5f) meshes.gear.draw();
-        }
-        if (hw) meshes.drawStores(*hw);
-        if (gunsOut) {
-          scene.set("uModel", m);
-          render::MeshBuilder gb;
-          for (int side = 0; side < 2; ++side) {
-            if (!lo.doorGun[side]) continue;
-            const glm::vec3 aim = hw ? hw->doorAim(side) : glm::vec3(side ? 1.0f : -1.0f, -0.1f, 0.0f);
-            if (meshes.original) render::buildDoorGun(gb, side, aim, render::OriginalMi24::doorGunPivot(side), true, false);
-            else render::buildDoorGun(gb, side, aim);
-          }
-          meshes.doorView.upload(gb.verts);
-          meshes.doorView.draw();
-        }
-        const glm::mat4 hub = m * glm::translate(glm::mat4(1.0f), render::kMainRotorHub);
-        scene.set("uModel", hub * glm::rotate(glm::mat4(1.0f), -h.rotorAngle, glm::vec3(0, 1, 0)));
-        (h.rotorRpm < 30.0f ? meshes.rotorStopped : meshes.rotor).draw();
-        scene.set("uModel", m * glm::translate(glm::mat4(1.0f), render::kTailRotorHub) *
-                                glm::rotate(glm::mat4(1.0f), h.tailRotorAngle, glm::vec3(1, 0, 0)));
-        meshes.tailRotor.draw();
         scene.set("uModel", glm::mat4(1.0f));
-      }
-      // The other Hinds' wrecks (and to the bowman the host's).
-      std::vector<const sim::Debris*> wrecked;
-      for (const sim::Debris& w : wrecks) wrecked.push_back(&w);
-      if (bowmanGame) wrecked.push_back(&debris);
-      for (const UnitWreck& w : unitWrecks) vehicles.drawPieces(scene, w.debris, w.kind, cs.eye, viewDistance);
-      for (const sim::Debris* w : wrecked)
-        for (size_t i = 0; i < w->pieces().size() && i < meshes.pieces.size(); ++i) {
-          scene.set("uModel", glm::translate(glm::mat4(1.0f), w->pieces()[i].pos) * glm::mat4_cast(w->pieces()[i].orient));
-          if (meshes.pieceCull[i]) glEnable(GL_CULL_FACE);
-          meshes.pieces[i].draw();
-          glDisable(GL_CULL_FACE);
-        }
-      scene.set("uModel", glm::mat4(1.0f));
-      {
-        // Interceptor drones in the air near enough to make out (further off a dark streak
-        // among the effects), along their flight and banked into their turn; not the one whose
-        // camera we look through.
-        const sim::Projectile* flown = camera.mode == render::ViewMode::Drone ? weapons.interceptorOf(droneOwner()) : nullptr;
-        render::MeshBuilder lb;
-        auto litavrs = [&](const std::vector<sim::Projectile>& shots) {
-          for (const sim::Projectile& s : shots) {
-            if (s.type != sim::WeaponType::Interceptor || &s == flown || glm::distance(s.pos, cs.eye) > render::kInterceptorModelRange ||
-                glm::length(s.vel) < 1.0f)
-              continue;
-            const glm::vec3 f = glm::normalize(s.vel);
+        {
+          // The men on foot, and the lone bowmen about (his own game draws not him) with their
+          // arrows in the air.
+          const std::vector<sim::Walker>& men = troops.walkers();
+          std::vector<net::BowmanPose> bowmen = joining ? netFrame.bowmen : std::vector<net::BowmanPose>();
+          if (!joining)
+            for (const auto& p : peers)
+              if (p->bowman() && p->onFoot && p->link.open()) bowmen.push_back(p->pose);
+          if (bowmanGame) bowmen.push_back(net::BowmanPose::of(bowman));  // (last: his arrow only)
+          render::MeshBuilder ab;
+          for (size_t k = 0; k < bowmen.size(); ++k) {
+            const net::BowmanPose& b = bowmen[k];
+            // (Dead, on his back.)
+            const glm::mat4 lying = b.dead ? glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.15f, 0.0f)) * glm::rotate(glm::mat4(1.0f), 1.5708f, glm::vec3(1, 0, 0))
+                                           : glm::mat4(1.0f);
+            if (!(bowmanGame && !bowOrbit && !bowArrow && k + 1 == bowmen.size()))
+              render::buildBowmanFigure(ab, glm::translate(glm::mat4(1.0f), b.pos) * glm::rotate(glm::mat4(1.0f), -b.yaw, glm::vec3(0, 1, 0)) * lying,
+                                        b.stride, b.walking && !b.dead ? 1.0f : 0.0f, b.dead ? 0.0f : b.draw, b.dead ? 0.0f : b.pitch, b.weapon);
+            if (!b.flying || glm::length(b.arrowVel) < 1.0f) continue;
+            const glm::vec3 f = glm::normalize(b.arrowVel);
             const glm::vec3 r = glm::normalize(glm::cross(f, std::fabs(f.y) < 0.98f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0)));
-            const glm::mat4 frame(glm::vec4(r, 0.0f), glm::vec4(glm::cross(r, f), 0.0f), glm::vec4(-f, 0.0f), glm::vec4(s.pos, 1.0f));
-            render::buildLitavr(lb, glm::rotate(frame, 1.2f * s.turning.x, glm::vec3(0, 0, 1)), s.age * 400.0f);
+            render::buildArrow(ab, glm::mat4(glm::vec4(r, 0.0f), glm::vec4(glm::cross(r, f), 0.0f), glm::vec4(-f, 0.0f), glm::vec4(b.arrowPos, 1.0f)));
           }
-        };
-        // And the missiles near enough, the same (their flames among the effects): the R-60, and
-        // the 9M114 rolling on its fins.
-        auto r60s = [&](const std::vector<sim::Projectile>& shots) {
-          for (const sim::Projectile& s : shots) {
-            const bool r60 = s.type == sim::WeaponType::R60;
-            if ((!r60 && s.type != sim::WeaponType::Shturm) || glm::distance(s.pos, cs.eye) > render::kMissileModelRange || glm::length(s.vel) < 1.0f)
-              continue;
-            const glm::vec3 f = glm::normalize(s.vel);
-            const glm::vec3 r = glm::normalize(glm::cross(f, std::fabs(f.y) < 0.98f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0)));
-            const glm::vec3 mid = s.pos - f * (r60 ? render::kR60Half : render::kShturmHalf);  // (its position is its nose)
-            const glm::mat4 frame(glm::vec4(r, 0.0f), glm::vec4(glm::cross(r, f), 0.0f), glm::vec4(-f, 0.0f), glm::vec4(mid, 1.0f));
-            if (r60) render::buildR60(lb, frame);
-            else render::buildShturm(lb, glm::rotate(frame, s.age * render::kShturmSpin * glm::two_pi<float>(), glm::vec3(0, 0, 1)),
-                                     render::kShturmSpin * glm::two_pi<float>() / 60.0f);
+          figures.draw(scene, men);
+          if (!ab.verts.empty()) {
+            meshes.arrows.upload(ab.verts);
+            scene.set("uModel", glm::mat4(1.0f));
+            meshes.arrows.draw();
           }
-        };
-        // The lone bowmen's LAW rockets (among footShots), nose first.
-        for (const sim::Projectile& s : footShots) {
-          if (!s.law || glm::distance(s.pos, cs.eye) > 400.0f || glm::length(s.vel) < 1.0f) continue;
-          const glm::vec3 f = glm::normalize(s.vel);
-          const glm::vec3 r = glm::normalize(glm::cross(f, std::fabs(f.y) < 0.98f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0)));
-          render::buildLawRocket(lb, glm::mat4(glm::vec4(r, 0.0f), glm::vec4(glm::cross(r, f), 0.0f), glm::vec4(-f, 0.0f), glm::vec4(s.pos, 1.0f)));
         }
-        for (const std::vector<sim::Projectile>& shots : {weapons.shots, wingShots()}) litavrs(shots), r60s(shots);
-        for (const auto& [hp, hw] : otherHinds)
-          if (hw && hw != &weapons) litavrs(hw->shots), r60s(hw->shots);
-        if (!lb.verts.empty()) {
-          meshes.litavrs.upload(lb.verts);
-          scene.set("uModel", glm::mat4(1.0f));
-          meshes.litavrs.draw();
-        }
-      }
-      if (pal.shadow > 0.01f) {
-        // Shadows: the ground under them multiplied darker, each pixel once (the stencil counts
-        // the pixels darkened: where shadows overlap, the second leaves them).
-        scene.set("uShadowDark", 1.0f - 0.55f * pal.shadow);
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_DST_COLOR, GL_ZERO);
-        glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(-2.0f, -8.0f);
-        glDepthMask(GL_FALSE);
-        glClear(GL_STENCIL_BUFFER_BIT);
-        glEnable(GL_STENCIL_TEST);
-        glStencilFunc(GL_EQUAL, 0, 0xff);
-        glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
-        vehicles.drawShadows(scene, targets, terrain, cs.eye, std::min(viewDistance, kShadowRange), pal.sunDir);
-        // A Hind's: ours, and the other player's in the network game.
-        auto hindShadow = [&](glm::vec3 p, glm::quat o, const sim::Helicopter& h, const sim::Weapons* w) {
-          glm::vec3 at, normal;
-          if (h.crashed || !render::shadowPlane(terrain, p, pal.sunDir, at, normal)) return;
-          const glm::mat4 flat = render::shadowMatrix(at, normal, pal.sunDir) * glm::translate(glm::mat4(1.0f), p) * glm::mat4_cast(o);
-          scene.set("uModel", flat);
-          scene.set("uShadow", 1.0f);
+        // The network game's other Hinds: the wingmen's in the host's game; the host's and the
+        // other wingmen's in a wingman's; the wingmen's to a crew. Their stores when we know them.
+        std::vector<std::pair<const sim::Helicopter*, const sim::Weapons*>> otherHinds;
+        for (const auto& w : wings)
+          if (w->flying) otherHinds.push_back({&w->heli, &w->weapons});
+        if (peerFlying) otherHinds.push_back({&peerHeli, &peerWeapons});
+        if (bowmanGame) otherHinds.push_back({&heli, &weapons});  // the host's Hind, far off among the rest
+        for (const auto& h : otherHelis) otherHinds.push_back({h.get(), nullptr});
+        for (const auto& [hp, hw] : otherHinds) {
+          if (hp->crashed) continue;
+          const sim::Helicopter& h = *hp;
+          const glm::mat4 m = glm::translate(glm::mat4(1.0f), h.pos) * glm::mat4_cast(h.orient);
+          scene.set("uModel", m);
+          // Every Hind of the game is armed as the host's: door guns in open doors, their gunners
+          // where we know where they aim (else straight out).
+          const sim::Loadout& lo = hw ? hw->loadout() : weapons.loadout();
+          const bool gunsOut = lo.doorGun[0] || lo.doorGun[1];
           if (meshes.original) {
+            glEnable(GL_CULL_FACE);
+            scene.set("uLivery", ukrainianLivery ? 1.0f : 0.0f);
             (h.gearPos > 0.5f ? meshes.origGearDown : meshes.origGearUp).draw();
-            meshes.origDoorsShut.draw();
-            meshes.origBody.draw();
+            (gunsOut ? meshes.origDoorsOpen : meshes.origDoorsShut).draw();
+            (gunsOut ? meshes.origBodyOpen : meshes.origBody).draw();
             meshes.origTurret.draw();
-            scene.set("uModel", flat * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, render::kOriginalMi24Lift, 0.0f)));
-            if (w) meshes.drawStores(*w);
+            scene.set("uLivery", 0.0f);
+            if (gunsOut) {
+              meshes.origCabin.draw();
+              for (int side = 0; side < 2; ++side)
+                if (lo.doorGun[side]) meshes.origGunner[side].draw();
+            }
+            glDisable(GL_CULL_FACE);
+            scene.set("uModel", glm::translate(m, glm::vec3(0.0f, render::kOriginalMi24Lift, 0.0f)));
           } else {
             meshes.exterior.draw();
             meshes.chinGun.draw();
             if (h.gearPos > 0.5f) meshes.gear.draw();
-            if (w) meshes.drawStores(*w);
           }
-          // The rotor: a dithered disc while it turns, the blades as they stand when it stops.
-          const glm::mat4 hub = flat * glm::translate(glm::mat4(1.0f), render::kMainRotorHub);
-          if (h.rotorRpm > 20.0f) {
-            scene.set("uShadow", 2.0f);
-            scene.set("uModel", hub);
-            meshes.disc.draw();
-          } else {
-            scene.set("uModel", hub * glm::rotate(glm::mat4(1.0f), -h.rotorAngle, glm::vec3(0, 1, 0)));
-            meshes.rotorStopped.draw();
+          if (hw) meshes.drawStores(*hw);
+          if (gunsOut) {
+            scene.set("uModel", m);
+            render::MeshBuilder gb;
+            for (int side = 0; side < 2; ++side) {
+              if (!lo.doorGun[side]) continue;
+              const glm::vec3 aim = hw ? hw->doorAim(side) : glm::vec3(side ? 1.0f : -1.0f, -0.1f, 0.0f);
+              if (meshes.original) render::buildDoorGun(gb, side, aim, render::OriginalMi24::doorGunPivot(side), true, false);
+              else render::buildDoorGun(gb, side, aim);
+            }
+            meshes.doorView.upload(gb.verts);
+            meshes.doorView.draw();
           }
-        };
-        if (!debris.active() && !bowmanGame) hindShadow(pos, orient, heli, &weapons);
-        for (const auto& [hp, hw] : otherHinds) hindShadow(hp->pos, hp->orient, *hp, hw);
-        scene.set("uShadow", 0.0f);
+          const glm::mat4 hub = m * glm::translate(glm::mat4(1.0f), render::kMainRotorHub);
+          scene.set("uModel", hub * glm::rotate(glm::mat4(1.0f), -h.rotorAngle, glm::vec3(0, 1, 0)));
+          (h.rotorRpm < 30.0f ? meshes.rotorStopped : meshes.rotor).draw();
+          scene.set("uModel", m * glm::translate(glm::mat4(1.0f), render::kTailRotorHub) *
+                                  glm::rotate(glm::mat4(1.0f), h.tailRotorAngle, glm::vec3(1, 0, 0)));
+          meshes.tailRotor.draw();
+          scene.set("uModel", glm::mat4(1.0f));
+        }
+        // The other Hinds' wrecks (and to the bowman the host's).
+        std::vector<const sim::Debris*> wrecked;
+        for (const sim::Debris& w : wrecks) wrecked.push_back(&w);
+        if (bowmanGame) wrecked.push_back(&debris);
+        for (const UnitWreck& w : unitWrecks) vehicles.drawPieces(scene, w.debris, w.kind, cs.eye, viewDistance);
+        for (const sim::Debris* w : wrecked)
+          for (size_t i = 0; i < w->pieces().size() && i < meshes.pieces.size(); ++i) {
+            scene.set("uModel", glm::translate(glm::mat4(1.0f), w->pieces()[i].pos) * glm::mat4_cast(w->pieces()[i].orient));
+            if (meshes.pieceCull[i]) glEnable(GL_CULL_FACE);
+            meshes.pieces[i].draw();
+            glDisable(GL_CULL_FACE);
+          }
         scene.set("uModel", glm::mat4(1.0f));
-        glDisable(GL_STENCIL_TEST);
-        glDepthMask(GL_TRUE);
-        glDisable(GL_POLYGON_OFFSET_FILL);
-        glDisable(GL_BLEND);
-      }
-      {
-        // Tracers, rockets, smoke and explosions: unlit, translucent, not hiding each other.
-        render::MeshBuilder eb;
-        std::vector<sim::Projectile> shotsSeen = allShots();
-        // From a door the gun is drawn in our cabin (render::buildDoorView), not where it stands
-        // in the original's doorway, which the rounds leave: that door's rounds drawn from the
-        // gun seen (the same offset all the way; 0.9 m makes nothing at the target).
-        if (camera.mode == render::ViewMode::Door && meshes.original && !bowmanGame) {
-          const glm::vec3 mirror{camera.doorSide ? 1.0f : -1.0f, 1.0f, 1.0f};
-          const glm::vec3 offset = orient * ((sim::Weapons::kDoorPoint - sim::Weapons::doorPivot) * mirror);
-          const glm::mat3 toBody = glm::transpose(glm::mat3(orient));
-          for (size_t i = 0; i < weapons.shots.size() && i < shotsSeen.size(); ++i) {
-            sim::Projectile& s = shotsSeen[i];
-            if (s.type == sim::WeaponType::DoorGun && (toBody * (s.vel - s.carrier)).x * mirror.x > 0.0f) s.pos += offset;
+        {
+          // Interceptor drones in the air near enough to make out (further off a dark streak
+          // among the effects), along their flight and banked into their turn; not the one whose
+          // camera we look through.
+          const sim::Projectile* flown = camera.mode == render::ViewMode::Drone ? weapons.interceptorOf(droneOwner()) : nullptr;
+          render::MeshBuilder lb;
+          auto litavrs = [&](const std::vector<sim::Projectile>& shots) {
+            for (const sim::Projectile& s : shots) {
+              if (s.type != sim::WeaponType::Interceptor || &s == flown || glm::distance(s.pos, cs.eye) > render::kInterceptorModelRange ||
+                  glm::length(s.vel) < 1.0f)
+                continue;
+              const glm::vec3 f = glm::normalize(s.vel);
+              const glm::vec3 r = glm::normalize(glm::cross(f, std::fabs(f.y) < 0.98f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0)));
+              const glm::mat4 frame(glm::vec4(r, 0.0f), glm::vec4(glm::cross(r, f), 0.0f), glm::vec4(-f, 0.0f), glm::vec4(s.pos, 1.0f));
+              render::buildLitavr(lb, glm::rotate(frame, 1.2f * s.turning.x, glm::vec3(0, 0, 1)), s.age * 400.0f);
+            }
+          };
+          // And the missiles near enough, the same (their flames among the effects): the R-60, and
+          // the 9M114 rolling on its fins.
+          auto r60s = [&](const std::vector<sim::Projectile>& shots) {
+            for (const sim::Projectile& s : shots) {
+              const bool r60 = s.type == sim::WeaponType::R60;
+              if ((!r60 && s.type != sim::WeaponType::Shturm) || glm::distance(s.pos, cs.eye) > render::kMissileModelRange || glm::length(s.vel) < 1.0f)
+                continue;
+              const glm::vec3 f = glm::normalize(s.vel);
+              const glm::vec3 r = glm::normalize(glm::cross(f, std::fabs(f.y) < 0.98f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0)));
+              const glm::vec3 mid = s.pos - f * (r60 ? render::kR60Half : render::kShturmHalf);  // (its position is its nose)
+              const glm::mat4 frame(glm::vec4(r, 0.0f), glm::vec4(glm::cross(r, f), 0.0f), glm::vec4(-f, 0.0f), glm::vec4(mid, 1.0f));
+              if (r60) render::buildR60(lb, frame);
+              else render::buildShturm(lb, glm::rotate(frame, s.age * render::kShturmSpin * glm::two_pi<float>(), glm::vec3(0, 0, 1)),
+                                       render::kShturmSpin * glm::two_pi<float>() / 60.0f);
+            }
+          };
+          // The lone bowmen's LAW rockets (among footShots), nose first.
+          for (const sim::Projectile& s : footShots) {
+            if (!s.law || glm::distance(s.pos, cs.eye) > 400.0f || glm::length(s.vel) < 1.0f) continue;
+            const glm::vec3 f = glm::normalize(s.vel);
+            const glm::vec3 r = glm::normalize(glm::cross(f, std::fabs(f.y) < 0.98f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0)));
+            render::buildLawRocket(lb, glm::mat4(glm::vec4(r, 0.0f), glm::vec4(glm::cross(r, f), 0.0f), glm::vec4(-f, 0.0f), glm::vec4(s.pos, 1.0f)));
+          }
+          for (const std::vector<sim::Projectile>& shots : {weapons.shots, wingShots()}) litavrs(shots), r60s(shots);
+          for (const auto& [hp, hw] : otherHinds)
+            if (hw && hw != &weapons) litavrs(hw->shots), r60s(hw->shots);
+          if (!lb.verts.empty()) {
+            meshes.litavrs.upload(lb.verts);
+            scene.set("uModel", glm::mat4(1.0f));
+            meshes.litavrs.draw();
           }
         }
-        effects.build(eb, shotsSeen, cs.eye, pos - heli.pos);
-        for (const auto& [hp, hw] : otherHinds)
-          if (hw && hw != &weapons) effects.build(eb, hw->shots, cs.eye);
-        effects.buildEnemy(eb, enemy.shots(), enemy.flaresInAir(), cs.eye);
-        effects.buildChaff(eb, enemy.chaffInAir(), cs.eye);
-        effects.buildLights(eb, runwayLights, cs.eye, pal.lamps);
-        // (The drone's camera sees in the infra-red at night: as night vision, the engines glowing.)
-        std::vector<glm::mat4> hindFrames;
-        if (!cockpit && !heli.crashed && !bowmanGame) hindFrames.push_back(glm::translate(glm::mat4(1.0f), pos) * glm::mat4_cast(orient));
-        for (const auto& [hp, hw] : otherHinds)
-          if (!hp->crashed) hindFrames.push_back(glm::translate(glm::mat4(1.0f), hp->pos) * glm::mat4_cast(hp->orient));
-        effects.buildEngineGlows(eb, targets, hindFrames, cs.eye, pal.lamps,
-                                 nightVision || (camera.mode == render::ViewMode::Drone && pal.lamps > 0.2f));
-        if (!eb.verts.empty()) {
-          meshes.effects.upload(eb.verts);
+        if (pal.shadow > 0.01f) {
+          // Shadows: the ground under them multiplied darker, each pixel once (the stencil counts
+          // the pixels darkened: where shadows overlap, the second leaves them).
+          scene.set("uShadowDark", 1.0f - 0.55f * pal.shadow);
+          glEnable(GL_BLEND);
+          glBlendFunc(GL_DST_COLOR, GL_ZERO);
+          glEnable(GL_POLYGON_OFFSET_FILL);
+          glPolygonOffset(-2.0f, -8.0f);
+          glDepthMask(GL_FALSE);
+          glClear(GL_STENCIL_BUFFER_BIT);
+          glEnable(GL_STENCIL_TEST);
+          glStencilFunc(GL_EQUAL, 0, 0xff);
+          glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
+          vehicles.drawShadows(scene, targets, terrain, cs.eye, std::min(viewDistance, kShadowRange), pal.sunDir);
+          // A Hind's: ours, and the other player's in the network game.
+          auto hindShadow = [&](glm::vec3 p, glm::quat o, const sim::Helicopter& h, const sim::Weapons* w) {
+            glm::vec3 at, normal;
+            if (h.crashed || !render::shadowPlane(terrain, p, pal.sunDir, at, normal)) return;
+            const glm::mat4 flat = render::shadowMatrix(at, normal, pal.sunDir) * glm::translate(glm::mat4(1.0f), p) * glm::mat4_cast(o);
+            scene.set("uModel", flat);
+            scene.set("uShadow", 1.0f);
+            if (meshes.original) {
+              (h.gearPos > 0.5f ? meshes.origGearDown : meshes.origGearUp).draw();
+              meshes.origDoorsShut.draw();
+              meshes.origBody.draw();
+              meshes.origTurret.draw();
+              scene.set("uModel", flat * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, render::kOriginalMi24Lift, 0.0f)));
+              if (w) meshes.drawStores(*w);
+            } else {
+              meshes.exterior.draw();
+              meshes.chinGun.draw();
+              if (h.gearPos > 0.5f) meshes.gear.draw();
+              if (w) meshes.drawStores(*w);
+            }
+            // The rotor: a dithered disc while it turns, the blades as they stand when it stops.
+            const glm::mat4 hub = flat * glm::translate(glm::mat4(1.0f), render::kMainRotorHub);
+            if (h.rotorRpm > 20.0f) {
+              scene.set("uShadow", 2.0f);
+              scene.set("uModel", hub);
+              meshes.disc.draw();
+            } else {
+              scene.set("uModel", hub * glm::rotate(glm::mat4(1.0f), -h.rotorAngle, glm::vec3(0, 1, 0)));
+              meshes.rotorStopped.draw();
+            }
+          };
+          if (!debris.active() && !bowmanGame) hindShadow(pos, orient, heli, &weapons);
+          for (const auto& [hp, hw] : otherHinds) hindShadow(hp->pos, hp->orient, *hp, hw);
+          scene.set("uShadow", 0.0f);
           scene.set("uModel", glm::mat4(1.0f));
+          glDisable(GL_STENCIL_TEST);
+          glDepthMask(GL_TRUE);
+          glDisable(GL_POLYGON_OFFSET_FILL);
+          glDisable(GL_BLEND);
+        }
+        {
+          // Tracers, rockets, smoke and explosions: unlit, translucent, not hiding each other.
+          render::MeshBuilder eb;
+          std::vector<sim::Projectile> shotsSeen = allShots();
+          // From a door the gun is drawn in our cabin (render::buildDoorView), not where it stands
+          // in the original's doorway, which the rounds leave: that door's rounds drawn from the
+          // gun seen (the same offset all the way; 0.9 m makes nothing at the target).
+          if (camera.mode == render::ViewMode::Door && meshes.original && !bowmanGame) {
+            const glm::vec3 mirror{camera.doorSide ? 1.0f : -1.0f, 1.0f, 1.0f};
+            const glm::vec3 offset = orient * ((sim::Weapons::kDoorPoint - sim::Weapons::doorPivot) * mirror);
+            const glm::mat3 toBody = glm::transpose(glm::mat3(orient));
+            for (size_t i = 0; i < weapons.shots.size() && i < shotsSeen.size(); ++i) {
+              sim::Projectile& s = shotsSeen[i];
+              if (s.type == sim::WeaponType::DoorGun && (toBody * (s.vel - s.carrier)).x * mirror.x > 0.0f) s.pos += offset;
+            }
+          }
+          effects.build(eb, shotsSeen, cs.eye, pos - heli.pos);
+          for (const auto& [hp, hw] : otherHinds)
+            if (hw && hw != &weapons) effects.build(eb, hw->shots, cs.eye);
+          effects.buildEnemy(eb, enemy.shots(), enemy.flaresInAir(), cs.eye);
+          effects.buildChaff(eb, enemy.chaffInAir(), cs.eye);
+          effects.buildLights(eb, runwayLights, cs.eye, pal.lamps);
+          // (The drone's camera sees in the infra-red at night: as night vision, the engines glowing.)
+          std::vector<glm::mat4> hindFrames;
+          if (!cockpit && !heli.crashed && !bowmanGame) hindFrames.push_back(glm::translate(glm::mat4(1.0f), pos) * glm::mat4_cast(orient));
+          for (const auto& [hp, hw] : otherHinds)
+            if (!hp->crashed) hindFrames.push_back(glm::translate(glm::mat4(1.0f), hp->pos) * glm::mat4_cast(hp->orient));
+          effects.buildEngineGlows(eb, targets, hindFrames, cs.eye, pal.lamps,
+                                   nightVision || (camera.mode == render::ViewMode::Drone && pal.lamps > 0.2f));
+          if (!eb.verts.empty()) {
+            meshes.effects.upload(eb.verts);
+            scene.set("uModel", glm::mat4(1.0f));
+            scene.set("uUnlit", 1.0f);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glDepthMask(GL_FALSE);
+            meshes.effects.draw();
+            glDepthMask(GL_TRUE);
+            glDisable(GL_BLEND);
+            scene.set("uUnlit", 0.0f);
+          }
+        }
+
+        // Pass 2: our own helicopter (cockpit frame is centimetres from the eye).
+        glClear(GL_DEPTH_BUFFER_BIT);
+        const glm::mat4 projNear = stereo.projection(glm::perspective(fov, aspect, cockpit ? 0.05f : 0.5f, cockpit ? 80.0f : 600.0f), eye);
+        scene.set("uViewProj", projNear * eyeView);
+        glm::mat4 model = glm::translate(glm::mat4(1.0f), pos) * glm::mat4_cast(orient);
+        scene.set("uModel", model);
+        const bool brokenUp = debris.active() && !bowmanGame;
+        if (brokenUp) {
+          const auto& ps = debris.pieces();
+          for (size_t i = 0; i < ps.size() && i < meshes.pieces.size(); ++i) {
+            scene.set("uModel", glm::translate(glm::mat4(1.0f), ps[i].pos) * glm::mat4_cast(ps[i].orient));
+            if (meshes.pieceCull[i]) glEnable(GL_CULL_FACE);
+            meshes.pieces[i].draw();
+            glDisable(GL_CULL_FACE);
+          }
+          scene.set("uModel", model);
+        } else if (!pictureWhole && !noCockpit && !bowmanGame) {
+          // From a door the outside of the original's airframe (its one-sided polygons show only
+          // what is out of the window: the wings, the stores), and the cabin around.
+          const bool orig = meshes.original && (!cockpit || door);
+          // The original's polygons are one-sided.
+          if (orig) glEnable(GL_CULL_FACE);
+          if (orig) scene.set("uLivery", ukrainianLivery ? 1.0f : 0.0f);
+          // With door guns the doors are open, the gunners at them in the cabin.
+          const bool gunsOut = orig && !door && (weapons.loadout().doorGun[0] || weapons.loadout().doorGun[1]);
+          const auto drawOrig = [&](bool body) {
+            (heli.gearPos > 0.5f ? meshes.origGearDown : meshes.origGearUp).draw();
+            (troops.doorsOpen() || gunsOut ? meshes.origDoorsOpen : meshes.origDoorsShut).draw();
+            if (body) meshes.origBody.draw();
+          };
+          if (door) {
+            // Our cabin first, and of the original's airframe only what is not on it: its fuselage
+            // is narrower than our cabin, so its intakes and the like stand inside it (and showed
+            // through its walls).
+            scene.set("uLivery", 0.0f);
+            glDisable(GL_CULL_FACE);
+            // The gun points where its gunner looks: ours, or the computer's where he aims.
+            const glm::vec3 gunDir = mirrored || ownDoor ? glm::inverse(orient) * sightDir
+                                                                                       : weapons.doorAim(camera.doorSide);
+            render::MeshBuilder db;
+            render::buildDoorView(db, camera.doorSide, gunDir);
+            meshes.doorView.upload(db.verts);
+            glClear(GL_STENCIL_BUFFER_BIT);
+            glEnable(GL_STENCIL_TEST);
+            glStencilFunc(GL_ALWAYS, 1, 0xff);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+            meshes.doorView.draw();
+            glStencilFunc(GL_NOTEQUAL, 1, 0xff);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+            if (orig) {
+              glEnable(GL_CULL_FACE);
+              scene.set("uLivery", ukrainianLivery ? 1.0f : 0.0f);
+              drawOrig(true);
+            }
+            glDisable(GL_STENCIL_TEST);
+          } else {
+            if (orig) drawOrig(false);
+            if (!cockpit) (orig ? (gunsOut ? meshes.origBodyOpen : meshes.origBody) : meshes.exterior).draw();
+            if (!cockpit && gunsOut) {
+              scene.set("uLivery", 0.0f);
+              meshes.origCabin.draw();
+              for (int side = 0; side < 2; ++side)
+                if (weapons.loadout().doorGun[side]) meshes.origGunner[side].draw();
+              scene.set("uLivery", ukrainianLivery ? 1.0f : 0.0f);
+            }
+          }
+          const glm::vec3 pivot = sim::Weapons::kTurretPivot;
+          scene.set("uModel", model * glm::translate(glm::mat4(1.0f), pivot) *
+                                  glm::rotate(glm::mat4(1.0f), weapons.turretAz(), glm::vec3(0, 1, 0)) *
+                                  glm::rotate(glm::mat4(1.0f), weapons.turretEl(), glm::vec3(1, 0, 0)) *
+                                  glm::translate(glm::mat4(1.0f), -pivot));
+          (orig ? meshes.origTurret : meshes.chinGun).draw();
+          scene.set("uLivery", 0.0f);
+          glDisable(GL_CULL_FACE);
+          // The stores hang from the original's wings, which stand higher on their longer gear.
+          scene.set("uModel", orig ? glm::translate(model, glm::vec3(0.0f, render::kOriginalMi24Lift, 0.0f)) : model);
+          meshes.drawStores(weapons);
+          scene.set("uModel", model);
+          // The door guns from outside, pointing where their gunners have them.
+          if (!cockpit && (weapons.loadout().doorGun[0] || weapons.loadout().doorGun[1])) {
+            render::MeshBuilder gb;
+            // (On the original's model in its doorway, on a post by the floor.)
+            for (int side = 0; side < 2; ++side) {
+              if (!weapons.loadout().doorGun[side]) continue;
+              if (meshes.original) render::buildDoorGun(gb, side, weapons.doorAim(side), render::OriginalMi24::doorGunPivot(side), true, false);
+              else render::buildDoorGun(gb, side, weapons.doorAim(side));
+            }
+            meshes.doorView.upload(gb.verts);
+            meshes.doorView.draw();
+          }
+        }
+        render::InstrumentData id;
+        if (cockpit) {
+          id.speedKmh = heli.trueAirspeed() * 3.6f;
+          id.pitchDeg = heli.pitchDeg();
+          id.rollDeg = heli.rollDeg();
+          id.headingDeg = heli.headingDeg();
+          id.verticalSpeed = heli.vel.y;
+          float radarAlt = heli.radarAltitude();
+          id.radarAltitude = radarAlt < 700.0f ? radarAlt : -1.0f;
+          id.baroAltitude = heli.baroAltitude();
+          id.torque = heli.torque;
+          id.gLoad = gLoad;
+          glm::vec3 vb = glm::inverse(heli.orient) * heli.vel;
+          id.slipDeg = glm::length(vb) > 3.0f ? glm::degrees(std::atan2(vb.x, -vb.z)) : 0.0f;
+          id.yawRateDeg = -glm::degrees(heli.omega.y);
+          id.clockSeconds = (haveMission ? mission.startHour : freeHour) * 3600.0f + float(simTime);
+          id.gearDown = heli.gearDown;
+          id.gearMoving = heli.gearPos > 0.0f && heli.gearPos < 1.0f;
+          id.brakes = heli.brakes;
+          id.position = {heli.pos.x, heli.pos.z};
+          id.home = startPad;
+          id.steer = missionState.active() ? missionState.steerPoint() : startPad;
+          id.route = missionState.route();
+          id.waypoint = missionState.active() && heli.works(sim::System::Nav) ? missionState.waypoint() : -1;
+          for (int k = 0; k < sim::kSystems; ++k) id.failed[k] = !heli.works(sim::System(k));
+          id.fuelDamaged = heli.damage.fuelLeak > 0.0f;
+          id.text = displayText;
+          id.fuelKg = heli.fuel;
+          id.mapLight = pal.mapLight;
+          id.dialLight = instrumentLights ? glm::max(render::cockpitLight(pal), kInstrumentLamps) : render::cockpitLight(pal);
+        for (int k = 0; k < 2; ++k) {
+          id.engineFailed[k] = heli.engineOut(k);
+          id.engineWarning[k] = heli.damage.engine[k] < 100.0f;
+        }
+        id.fire = heli.engineFire(0) || heli.engineFire(1);
+        id.jammer = enemy.jammer;
+          id.engineRpm = heli.engineRpm;
+          id.rotorRpm = heli.rotorRpm;
+          const sim::Threat& threat = heard.threat;
+          id.threat = threat.active;
+          id.threatClass = int(threat.cls);
+          id.threatBearing = threat.bearingDeg;
+          id.threatProximity = threat.proximity;
+          const sim::WeaponType sel = weapons.selected();
+          for (int p = 0; p < sim::kPylons; ++p) {
+            const sim::StoreInfo& si = sim::storeInfo(weapons.loadout().at(sim::Pylon(p)));
+            id.stationRounds[p] = weapons.pylonRounds(sim::Pylon(p));
+            id.stationSelected[p] = si.available && si.rounds > 0 && si.weapon == sel;
+          }
+          id.stationRounds[3] = weapons.rounds(sim::WeaponType::YakB);
+          id.stationSelected[3] = sel == sim::WeaponType::YakB;
+          id.weapon = sim::weaponName(sel);
+        }
+        if (cockpit && !pictureWhole && !door && !noCockpit) {
+          render::MeshBuilder ib;
+          if (gunnerSeat) render::buildGunnerCockpit(ib, id);
+          else render::buildPilotCockpit(ib, id);
+          meshes.instruments.upload(ib.verts);
           scene.set("uUnlit", 1.0f);
+          meshes.instruments.draw();
+          scene.set("uUnlit", 0.0f);
+        }
+        if (heli.gearPos > 0.5f && !meshes.original && !(cockpit && !door) && !brokenUp && !noCockpit && !bowmanGame) meshes.gear.draw();
+        glm::mat4 hub = model * glm::translate(glm::mat4(1.0f), render::kMainRotorHub);
+        // Russian rotors turn clockwise seen from above.
+        // From the cockpit the blades are only a blur (the disc below).
+        if ((!cockpit || heli.crashed) && !brokenUp && !bowmanGame) {
+          scene.set("uModel", hub * glm::rotate(glm::mat4(1.0f), -heli.rotorAngle, glm::vec3(0, 1, 0)));
+          (heli.rotorRpm < 30.0f ? meshes.rotorStopped : meshes.rotor).draw();
+        }
+        scene.set("uModel", model * glm::translate(glm::mat4(1.0f), render::kTailRotorHub) *
+                                glm::rotate(glm::mat4(1.0f), heli.tailRotorAngle, glm::vec3(1, 0, 0)));
+        if (!brokenUp && !bowmanGame) meshes.tailRotor.draw();
+        if (!heli.crashed && !bowmanGame) {
           glEnable(GL_BLEND);
           glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
           glDepthMask(GL_FALSE);
-          meshes.effects.draw();
+          scene.set("uModel", hub);
+          meshes.disc.draw();
           glDepthMask(GL_TRUE);
           glDisable(GL_BLEND);
-          scene.set("uUnlit", 0.0f);
         }
-      }
+        if (bowmanGame && eye == 0) {
+          // The cases of the rounds fired since the last frame, out of the M60's port as he holds it.
+          const glm::mat4 toWorld = glm::inverse(cs.view);
+          const glm::mat4 gun = toWorld * render::m60View(bowman.kick, -1.0f);
+          const glm::vec3 port(gun * glm::vec4(render::kM60Port, 1.0f));
+          const glm::vec3 right = glm::normalize(glm::mat3(gun) * glm::vec3(1, 0, 0)), up = glm::normalize(glm::mat3(gun) * glm::vec3(0, 1, 0));
+          const glm::vec3 back = glm::normalize(glm::mat3(gun) * glm::vec3(0, 0, 1));
+          for (int n = std::min(bowman.shots() - casingShots, 8); n > 0 && !bowOrbit && !bowArrow; --n)
+            casings.eject(port, right, up, back, glm::vec3(bowman.vel.x, 0.0f, bowman.vel.y));
+          casingShots = bowman.shots();
+          casings.step(frameDt, terrain);
+        }
+        if (bowmanGame && !bowOrbit && !bowArrow) {
+          // His bow and hands, right before his eyes.
+          render::MeshBuilder bb;
+          casings.build(bb, cs.view);
+          const bool nocked = bowman.state == sim::Bowman::State::Ready || bowman.state == sim::Bowman::State::Drawing;
+          if (bowman.dead()) {}
+          else if (bowman.weapon == sim::Bowman::Weapon::M60)
+            render::buildM60View(bb, bowman.kick, bowman.reload > 0.0f ? 1.0f - bowman.reload / sim::Bowman::kM60Reload : -1.0f);
+          else if (bowman.weapon == sim::Bowman::Weapon::Law)
+            render::buildLawView(bb, bowman.kick, 1.0f - bowman.lawReady / sim::Bowman::kLawReady);
+          else render::buildBowView(bb, bowman.draw, nocked, bowman.state == sim::Bowman::State::Fitting ? bowman.fitting() : -1.0f);
+          glClear(GL_DEPTH_BUFFER_BIT);
+          scene.set("uViewProj", stereo.projection(glm::perspective(fov, aspect, 0.02f, 5.0f), eye) * eyeView);
+          scene.set("uModel", glm::inverse(cs.view));
+          meshes.bow.upload(bb.verts);
+          meshes.bow.draw();
+          scene.set("uModel", glm::mat4(1.0f));
+        }
+        if (usePicture) {
+          if (!pictureWhole) pictureFade.capture(dw, dh);
+          const float left = picture.frontLeft(dw, dh, pan), scale = picture.scale(dh), drop = lift * scale;
+          if (gaugesReady) gauges.drawUnder(id, gunnerSeat, dw, dh, left, scale, drop);
+          // The instruments' lamps light the dials' marks on the panel below the glare shield.
+          picture.draw(dw, dh, pan, lift, glm::min(render::cockpitLight(pal), glm::vec3(1.0f)),
+                       instrumentLights ? kInstrumentLamps : glm::vec3(0.0f), gunnerSeat ? kGunnerPanelRow : kPilotPanelRow);
+          if (gaugesReady) gauges.drawOver(id, gunnerSeat, dw, dh, left, scale, drop);
+          if (!pictureWhole) pictureFade.drawBack(0.0f, 1.0f - pictureShown);
+        }
 
-      // Pass 2: our own helicopter (cockpit frame is centimetres from the eye).
-      glClear(GL_DEPTH_BUFFER_BIT);
-      glm::mat4 projNear = glm::perspective(fov, aspect, cockpit ? 0.05f : 0.5f, cockpit ? 80.0f : 600.0f);
-      scene.set("uViewProj", projNear * cs.view);
-      glm::mat4 model = glm::translate(glm::mat4(1.0f), pos) * glm::mat4_cast(orient);
-      scene.set("uModel", model);
-      const bool brokenUp = debris.active() && !bowmanGame;
-      if (brokenUp) {
-        const auto& ps = debris.pieces();
-        for (size_t i = 0; i < ps.size() && i < meshes.pieces.size(); ++i) {
-          scene.set("uModel", glm::translate(glm::mat4(1.0f), ps[i].pos) * glm::mat4_cast(ps[i].orient));
-          if (meshes.pieceCull[i]) glEnable(GL_CULL_FACE);
-          meshes.pieces[i].draw();
-          glDisable(GL_CULL_FACE);
-        }
-        scene.set("uModel", model);
-      } else if (!pictureWhole && !noCockpit && !bowmanGame) {
-        // From a door the outside of the original's airframe (its one-sided polygons show only
-        // what is out of the window: the wings, the stores), and the cabin around.
-        const bool orig = meshes.original && (!cockpit || door);
-        // The original's polygons are one-sided.
-        if (orig) glEnable(GL_CULL_FACE);
-        if (orig) scene.set("uLivery", ukrainianLivery ? 1.0f : 0.0f);
-        // With door guns the doors are open, the gunners at them in the cabin.
-        const bool gunsOut = orig && !door && (weapons.loadout().doorGun[0] || weapons.loadout().doorGun[1]);
-        const auto drawOrig = [&](bool body) {
-          (heli.gearPos > 0.5f ? meshes.origGearDown : meshes.origGearUp).draw();
-          (troops.doorsOpen() || gunsOut ? meshes.origDoorsOpen : meshes.origDoorsShut).draw();
-          if (body) meshes.origBody.draw();
-        };
-        if (door) {
-          // Our cabin first, and of the original's airframe only what is not on it: its fuselage
-          // is narrower than our cabin, so its intakes and the like stand inside it (and showed
-          // through its walls).
-          scene.set("uLivery", 0.0f);
-          glDisable(GL_CULL_FACE);
-          // The gun points where its gunner looks: ours, or the computer's where he aims.
-          const glm::vec3 gunDir = mirrored || ownDoor ? glm::inverse(orient) * sightDir
-                                                                                     : weapons.doorAim(camera.doorSide);
-          render::MeshBuilder db;
-          render::buildDoorView(db, camera.doorSide, gunDir);
-          meshes.doorView.upload(db.verts);
-          glClear(GL_STENCIL_BUFFER_BIT);
-          glEnable(GL_STENCIL_TEST);
-          glStencilFunc(GL_ALWAYS, 1, 0xff);
-          glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
-          meshes.doorView.draw();
-          glStencilFunc(GL_NOTEQUAL, 1, 0xff);
-          glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-          if (orig) {
-            glEnable(GL_CULL_FACE);
-            scene.set("uLivery", ukrainianLivery ? 1.0f : 0.0f);
-            drawOrig(true);
-          }
-          glDisable(GL_STENCIL_TEST);
-        } else {
-          if (orig) drawOrig(false);
-          if (!cockpit) (orig ? (gunsOut ? meshes.origBodyOpen : meshes.origBody) : meshes.exterior).draw();
-          if (!cockpit && gunsOut) {
-            scene.set("uLivery", 0.0f);
-            meshes.origCabin.draw();
+        // HUD.
+        render::HudData hd;
+        hd.cockpit = cockpit;
+        hd.gunner = gunnerSeat;
+        hd.black = hudBlack;
+        hd.fovY = fov;
+        hd.infinityX = stereo.infinity(eye, dw);
+        hd.magnification = magnification;
+        // The HUD is on the collimator glass: readable only when the pilot looks roughly ahead.
+        // The pilot's HUD knocked out is dark (the gunner's sight is his own).
+        // With the cockpit picture the HUD is there as long as its glass is (it slides with the
+        // picture); in the modelled cockpit only looking about straight ahead.
+        hd.headUp = !door && (gunnerSeat || heli.works(sim::System::Hud)) &&
+                    (usePicture || (std::fabs(camera.lookYaw()) < glm::radians(4.0f) && std::fabs(camera.lookPitch()) < glm::radians(25.0f)));
+        if (usePicture && !gunnerSeat) hd.hudShiftX = -pan * picture.scale(dh), hd.hudShiftY = -lift * picture.scale(dh);
+        // The door gunners' shot at the nearest enemy drone within a kilometre.
+        if (gunnerHints && !heli.crashed && (weapons.loadout().doorGun[0] || weapons.loadout().doorGun[1])) {
+          const sim::Vehicle* drone = nullptr;
+          for (const sim::Vehicle& v : targets.list)
+            if (!v.destroyed && v.side == sim::Side::Enemy && sim::vehicleType(v.kind).cls == sim::UnitClass::Drone &&
+                glm::distance(v.pos, heli.pos) < 1000.0f && (!drone || glm::distance(v.pos, heli.pos) < glm::distance(drone->pos, heli.pos)))
+              drone = &v;
+          if (drone) {
+            const glm::vec3 rel = drone->pos - heli.pos, rv = drone->vel - heli.vel, body = glm::inverse(heli.orient) * rel;
+            glm::vec3 fwd = heli.forward();
+            fwd.y = 0.0f;
+            fwd = glm::length(fwd) > 0.01f ? glm::normalize(fwd) : glm::vec3(0.0f, 0.0f, -1.0f);
+            const sim::Weapons::DoorShotParts parts = sim::Weapons::doorShotParts(rel, rv);
+            hd.doorShotShown = true;
+            hd.doorShotSide = 0;
             for (int side = 0; side < 2; ++side)
-              if (weapons.loadout().doorGun[side]) meshes.origGunner[side].draw();
-            scene.set("uLivery", ukrainianLivery ? 1.0f : 0.0f);
+              if (weapons.loadout().doorGun[side] && sim::Weapons::doorField(side, body)) hd.doorShotSide = side ? 'R' : 'L';
+            hd.doorShot = parts.near * parts.matched * parts.below;
+            hd.doorNear = parts.near, hd.doorMatched = parts.matched, hd.doorBelow = parts.below;
+            hd.doorOpenFire = sim::Weapons::kDoorOpenFire;
+            hd.doorShotHold = !weapons.doorGunnersFree;
+            hd.doorRange = glm::length(rel);
+            hd.doorAlongKmh = glm::dot(rv, fwd) * 3.6f;
+            hd.doorUpMs = rv.y;
+            hd.doorBelowM = -rel.y;
           }
         }
-        const glm::vec3 pivot = sim::Weapons::kTurretPivot;
-        scene.set("uModel", model * glm::translate(glm::mat4(1.0f), pivot) *
-                                glm::rotate(glm::mat4(1.0f), weapons.turretAz(), glm::vec3(0, 1, 0)) *
-                                glm::rotate(glm::mat4(1.0f), weapons.turretEl(), glm::vec3(1, 0, 0)) *
-                                glm::translate(glm::mat4(1.0f), -pivot));
-        (orig ? meshes.origTurret : meshes.chinGun).draw();
-        scene.set("uLivery", 0.0f);
-        glDisable(GL_CULL_FACE);
-        // The stores hang from the original's wings, which stand higher on their longer gear.
-        scene.set("uModel", orig ? glm::translate(model, glm::vec3(0.0f, render::kOriginalMi24Lift, 0.0f)) : model);
-        meshes.drawStores(weapons);
-        scene.set("uModel", model);
-        // The door guns from outside, pointing where their gunners have them.
-        if (!cockpit && (weapons.loadout().doorGun[0] || weapons.loadout().doorGun[1])) {
-          render::MeshBuilder gb;
-          // (On the original's model in its doorway, on a post by the floor.)
-          for (int side = 0; side < 2; ++side) {
-            if (!weapons.loadout().doorGun[side]) continue;
-            if (meshes.original) render::buildDoorGun(gb, side, weapons.doorAim(side), render::OriginalMi24::doorGunPivot(side), true, false);
-            else render::buildDoorGun(gb, side, weapons.doorAim(side));
-          }
-          meshes.doorView.upload(gb.verts);
-          meshes.doorView.draw();
-        }
-      }
-      render::InstrumentData id;
-      if (cockpit) {
-        id.speedKmh = heli.trueAirspeed() * 3.6f;
-        id.pitchDeg = heli.pitchDeg();
-        id.rollDeg = heli.rollDeg();
-        id.headingDeg = heli.headingDeg();
-        id.verticalSpeed = heli.vel.y;
-        float radarAlt = heli.radarAltitude();
-        id.radarAltitude = radarAlt < 700.0f ? radarAlt : -1.0f;
-        id.baroAltitude = heli.baroAltitude();
-        id.torque = heli.torque;
-        id.gLoad = gLoad;
-        glm::vec3 vb = glm::inverse(heli.orient) * heli.vel;
-        id.slipDeg = glm::length(vb) > 3.0f ? glm::degrees(std::atan2(vb.x, -vb.z)) : 0.0f;
-        id.yawRateDeg = -glm::degrees(heli.omega.y);
-        id.clockSeconds = (haveMission ? mission.startHour : freeHour) * 3600.0f + float(simTime);
-        id.gearDown = heli.gearDown;
-        id.gearMoving = heli.gearPos > 0.0f && heli.gearPos < 1.0f;
-        id.brakes = heli.brakes;
-        id.position = {heli.pos.x, heli.pos.z};
-        id.home = startPad;
-        id.steer = missionState.active() ? missionState.steerPoint() : startPad;
-        id.route = missionState.route();
-        id.waypoint = missionState.active() && heli.works(sim::System::Nav) ? missionState.waypoint() : -1;
-        for (int k = 0; k < sim::kSystems; ++k) id.failed[k] = !heli.works(sim::System(k));
-        id.fuelDamaged = heli.damage.fuelLeak > 0.0f;
-        id.text = displayText;
-        id.fuelKg = heli.fuel;
-        id.mapLight = pal.mapLight;
-        id.dialLight = instrumentLights ? glm::max(render::cockpitLight(pal), kInstrumentLamps) : render::cockpitLight(pal);
-      for (int k = 0; k < 2; ++k) {
-        id.engineFailed[k] = heli.engineOut(k);
-        id.engineWarning[k] = heli.damage.engine[k] < 100.0f;
-      }
-      id.fire = heli.engineFire(0) || heli.engineFire(1);
-      id.jammer = enemy.jammer;
-        id.engineRpm = heli.engineRpm;
-        id.rotorRpm = heli.rotorRpm;
-        const sim::Threat& threat = heard.threat;
-        id.threat = threat.active;
-        id.threatClass = int(threat.cls);
-        id.threatBearing = threat.bearingDeg;
-        id.threatProximity = threat.proximity;
-        const sim::WeaponType sel = weapons.selected();
-        for (int p = 0; p < sim::kPylons; ++p) {
-          const sim::StoreInfo& si = sim::storeInfo(weapons.loadout().at(sim::Pylon(p)));
-          id.stationRounds[p] = weapons.pylonRounds(sim::Pylon(p));
-          id.stationSelected[p] = si.available && si.rounds > 0 && si.weapon == sel;
-        }
-        id.stationRounds[3] = weapons.rounds(sim::WeaponType::YakB);
-        id.stationSelected[3] = sel == sim::WeaponType::YakB;
-        id.weapon = sim::weaponName(sel);
-      }
-      if (cockpit && !pictureWhole && !door && !noCockpit) {
-        render::MeshBuilder ib;
-        if (gunnerSeat) render::buildGunnerCockpit(ib, id);
-        else render::buildPilotCockpit(ib, id);
-        meshes.instruments.upload(ib.verts);
-        scene.set("uUnlit", 1.0f);
-        meshes.instruments.draw();
-        scene.set("uUnlit", 0.0f);
-      }
-      if (heli.gearPos > 0.5f && !meshes.original && !(cockpit && !door) && !brokenUp && !noCockpit && !bowmanGame) meshes.gear.draw();
-      glm::mat4 hub = model * glm::translate(glm::mat4(1.0f), render::kMainRotorHub);
-      // Russian rotors turn clockwise seen from above.
-      // From the cockpit the blades are only a blur (the disc below).
-      if ((!cockpit || heli.crashed) && !brokenUp && !bowmanGame) {
-        scene.set("uModel", hub * glm::rotate(glm::mat4(1.0f), -heli.rotorAngle, glm::vec3(0, 1, 0)));
-        (heli.rotorRpm < 30.0f ? meshes.rotorStopped : meshes.rotor).draw();
-      }
-      scene.set("uModel", model * glm::translate(glm::mat4(1.0f), render::kTailRotorHub) *
-                              glm::rotate(glm::mat4(1.0f), heli.tailRotorAngle, glm::vec3(1, 0, 0)));
-      if (!brokenUp && !bowmanGame) meshes.tailRotor.draw();
-      if (!heli.crashed && !bowmanGame) {
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glDepthMask(GL_FALSE);
-        scene.set("uModel", hub);
-        meshes.disc.draw();
-        glDepthMask(GL_TRUE);
-        glDisable(GL_BLEND);
-      }
-      if (bowmanGame) {
-        // The cases of the rounds fired since the last frame, out of the M60's port as he holds it.
-        const glm::mat4 toWorld = glm::inverse(cs.view);
-        const glm::mat4 gun = toWorld * render::m60View(bowman.kick, -1.0f);
-        const glm::vec3 port(gun * glm::vec4(render::kM60Port, 1.0f));
-        const glm::vec3 right = glm::normalize(glm::mat3(gun) * glm::vec3(1, 0, 0)), up = glm::normalize(glm::mat3(gun) * glm::vec3(0, 1, 0));
-        const glm::vec3 back = glm::normalize(glm::mat3(gun) * glm::vec3(0, 0, 1));
-        for (int n = std::min(bowman.shots() - casingShots, 8); n > 0 && !bowOrbit && !bowArrow; --n)
-          casings.eject(port, right, up, back, glm::vec3(bowman.vel.x, 0.0f, bowman.vel.y));
-        casingShots = bowman.shots();
-        casings.step(frameDt, terrain);
-      }
-      if (bowmanGame && !bowOrbit && !bowArrow) {
-        // His bow and hands, right before his eyes.
-        render::MeshBuilder bb;
-        casings.build(bb, cs.view);
-        const bool nocked = bowman.state == sim::Bowman::State::Ready || bowman.state == sim::Bowman::State::Drawing;
-        if (bowman.dead()) {}
-        else if (bowman.weapon == sim::Bowman::Weapon::M60)
-          render::buildM60View(bb, bowman.kick, bowman.reload > 0.0f ? 1.0f - bowman.reload / sim::Bowman::kM60Reload : -1.0f);
-        else if (bowman.weapon == sim::Bowman::Weapon::Law)
-          render::buildLawView(bb, bowman.kick, 1.0f - bowman.lawReady / sim::Bowman::kLawReady);
-        else render::buildBowView(bb, bowman.draw, nocked, bowman.state == sim::Bowman::State::Fitting ? bowman.fitting() : -1.0f);
-        glClear(GL_DEPTH_BUFFER_BIT);
-        scene.set("uViewProj", glm::perspective(fov, aspect, 0.02f, 5.0f) * cs.view);
-        scene.set("uModel", glm::inverse(cs.view));
-        meshes.bow.upload(bb.verts);
-        meshes.bow.draw();
-        scene.set("uModel", glm::mat4(1.0f));
-      }
-      if (usePicture) {
-        if (!pictureWhole) pictureFade.capture(dw, dh);
-        const float left = picture.frontLeft(dw, dh, pan), scale = picture.scale(dh), drop = lift * scale;
-        if (gaugesReady) gauges.drawUnder(id, gunnerSeat, dw, dh, left, scale, drop);
-        // The instruments' lamps light the dials' marks on the panel below the glare shield.
-        picture.draw(dw, dh, pan, lift, glm::min(render::cockpitLight(pal), glm::vec3(1.0f)),
-                     instrumentLights ? kInstrumentLamps : glm::vec3(0.0f), gunnerSeat ? kGunnerPanelRow : kPilotPanelRow);
-        if (gaugesReady) gauges.drawOver(id, gunnerSeat, dw, dh, left, scale, drop);
-        if (!pictureWhole) pictureFade.drawBack(0.0f, 1.0f - pictureShown);
-      }
-
-      // HUD.
-      render::HudData hd;
-      hd.cockpit = cockpit;
-      hd.gunner = gunnerSeat;
-      hd.black = hudBlack;
-      hd.fovY = fov;
-      hd.magnification = magnification;
-      // The HUD is on the collimator glass: readable only when the pilot looks roughly ahead.
-      // The pilot's HUD knocked out is dark (the gunner's sight is his own).
-      // With the cockpit picture the HUD is there as long as its glass is (it slides with the
-      // picture); in the modelled cockpit only looking about straight ahead.
-      hd.headUp = !door && (gunnerSeat || heli.works(sim::System::Hud)) &&
-                  (usePicture || (std::fabs(camera.lookYaw()) < glm::radians(4.0f) && std::fabs(camera.lookPitch()) < glm::radians(25.0f)));
-      if (usePicture && !gunnerSeat) hd.hudShiftX = -pan * picture.scale(dh), hd.hudShiftY = -lift * picture.scale(dh);
-      // The door gunners' shot at the nearest enemy drone within a kilometre.
-      if (gunnerHints && !heli.crashed && (weapons.loadout().doorGun[0] || weapons.loadout().doorGun[1])) {
-        const sim::Vehicle* drone = nullptr;
-        for (const sim::Vehicle& v : targets.list)
-          if (!v.destroyed && v.side == sim::Side::Enemy && sim::vehicleType(v.kind).cls == sim::UnitClass::Drone &&
-              glm::distance(v.pos, heli.pos) < 1000.0f && (!drone || glm::distance(v.pos, heli.pos) < glm::distance(drone->pos, heli.pos)))
-            drone = &v;
-        if (drone) {
-          const glm::vec3 rel = drone->pos - heli.pos, rv = drone->vel - heli.vel, body = glm::inverse(heli.orient) * rel;
-          glm::vec3 fwd = heli.forward();
-          fwd.y = 0.0f;
-          fwd = glm::length(fwd) > 0.01f ? glm::normalize(fwd) : glm::vec3(0.0f, 0.0f, -1.0f);
-          const sim::Weapons::DoorShotParts parts = sim::Weapons::doorShotParts(rel, rv);
-          hd.doorShotShown = true;
-          hd.doorShotSide = 0;
-          for (int side = 0; side < 2; ++side)
-            if (weapons.loadout().doorGun[side] && sim::Weapons::doorField(side, body)) hd.doorShotSide = side ? 'R' : 'L';
-          hd.doorShot = parts.near * parts.matched * parts.below;
-          hd.doorNear = parts.near, hd.doorMatched = parts.matched, hd.doorBelow = parts.below;
-          hd.doorOpenFire = sim::Weapons::kDoorOpenFire;
-          hd.doorShotHold = !weapons.doorGunnersFree;
-          hd.doorRange = glm::length(rel);
-          hd.doorAlongKmh = glm::dot(rv, fwd) * 3.6f;
-          hd.doorUpMs = rv.y;
-          hd.doorBelowM = -rel.y;
-        }
-      }
-      if (door) {
-        // At the door gun: its ring sight where it points, its rounds.
-        const int side = camera.doorSide;
-        hd.doorGun = std::string("GSHG ") + (side ? "RIGHT " : "LEFT ") + (weapons.doorReloading(side) ? std::string("RELOADING") : std::to_string(weapons.doorRounds(side))) +
-                     (weapons.doorGunnersFree ? "" : "  HOLD FIRE");
-        const bool mine = mirrored || ownDoor;
-        const glm::vec3 dir = mine ? sightDir : orient * weapons.doorAim(side);
-        glm::vec4 clip = vpWorld * glm::vec4(cs.eye + dir * 1000.0f, 1.0f);
-        if (clip.w > 0.0f) {
-          hd.doorMark = {(clip.x / clip.w * 0.5f + 0.5f) * dw, (clip.y / clip.w * 0.5f + 0.5f) * dh};
-          hd.doorMarkShown = true;
-        }
-      }
-      if (camera.mode == render::ViewMode::Drone) {
-        // Flying an interceptor: its speed and battery, the enemy fliers its camera sees marked,
-        // the one picked (or locked on) bracketed.
-        hd.droneView = true;
-        const sim::Projectile* d = weapons.interceptorWatched(droneOwner());
-        char buf[96];
-        if (d)
-          std::snprintf(buf, sizeof buf, "INTERCEPTOR %.0f KM/H  BATTERY %.0f S  %d LEFT", glm::length(d->vel) * 3.6f,
-                        std::max(0.0f, sim::Weapons::kInterceptorLife - d->age), weapons.rounds(sim::WeaponType::Interceptor));
-        else
-          std::snprintf(buf, sizeof buf, "%s", simTime - droneLaunchedAt < 2.0 ? "INTERCEPTOR - LAUNCHING" : "INTERCEPTOR - SIGNAL LOST");
-        hd.droneInfo = buf;
-        hd.droneStick = droneStick;
-        hd.droneLocked = d && d->locked;
-        hd.droneKeys = hd.droneLocked ? "LOCKED - FLYING ITSELF   G NEXT INTERCEPTOR" : "B NEXT TARGET   FIRE LOCK   G LET GO";
-        std::vector<int> marked = d ? droneMarked() : std::vector<int>();
-        if (hd.droneLocked) {
-          droneSel = d->target;
-          if (droneSel >= 0 && std::find(marked.begin(), marked.end(), droneSel) == marked.end()) marked.push_back(droneSel);
-        } else if (std::find(marked.begin(), marked.end(), droneSel) == marked.end()) droneSel = marked.empty() ? -1 : marked.front();
-        // The picked one first.
-        if (const auto at = std::find(marked.begin(), marked.end(), droneSel); at != marked.end()) std::rotate(marked.begin(), at, at + 1);
-        for (int i : marked) {
-          const glm::vec4 clip = vpWorld * glm::vec4(targets.list[size_t(i)].pos, 1.0f);
-          if (clip.w <= 0.0f) continue;
-          const glm::vec2 at{(clip.x / clip.w * 0.5f + 0.5f) * dw, (clip.y / clip.w * 0.5f + 0.5f) * dh};
-          if (i == droneSel) {
-            const sim::Vehicle& v = targets.list[size_t(i)];
-            const float dist = glm::distance(v.pos, cs.eye);
-            hd.droneSelected = true;
-            hd.droneLockable = !hd.droneLocked && dist <= sim::Weapons::kInterceptorLock;
-            hd.droneMarkText = sim::vehicleType(v.kind).name + " " + std::to_string(int(std::lround(dist / 10.0f)) * 10) + " M" +
-                               (hd.droneLocked ? "  LOCKED" : hd.droneLockable ? "  FIRE TO LOCK" : "");
-            hd.droneMarks.insert(hd.droneMarks.begin(), {at});
-          } else {
-            hd.droneMarks.push_back({at});
-          }
-        }
-      }
-      // (The pilot's HUD slides down with his cockpit picture as he looks up: drawn as from his
-      // seat's default pitch, the boresight comes about where it is.)
-      hd.boresightUp = (dh * 0.5f) / std::tan(fov * 0.5f) * std::tan(usePicture && !gunnerSeat ? -camera.seatPitch() : -camera.lookPitch());
-      hd.speedKmh = heli.trueAirspeed() * 3.6f;
-      // Tail first: going against where the nose points (in space: nose up in a climb it is
-      // forwards whatever little it drifts back over the ground; sideways or still, forwards).
-      hd.backwards = glm::dot(heli.forward(), heli.vel) < -0.5f;
-      {
-        // Over the ground, in the horizontal plane of the heading (not tilted with the airframe).
-        glm::vec3 f = orient * glm::vec3(0, 0, -1);
-        glm::vec2 fh = glm::length(glm::vec2(f.x, f.z)) > 1e-3f ? glm::normalize(glm::vec2(f.x, f.z)) : glm::vec2(0, -1);
-        glm::vec2 vh{heli.vel.x, heli.vel.z};
-        hd.forwardKmh = glm::dot(vh, fh) * 3.6f;
-        hd.sideKmh = glm::dot(vh, glm::vec2(-fh.y, fh.x)) * 3.6f;
-      }
-      float radar = heli.radarAltitude();
-      hd.radarAltitude = radar < 700.0f;
-      hd.altitude = hd.radarAltitude ? radar : heli.baroAltitude();
-      hd.verticalSpeed = heli.vel.y;
-      hd.torque = heli.torque;
-      hd.rotorFree = heli.rotorFree, hd.rotorRpm = heli.rotorRpm;
-      hd.headingDeg = heli.headingDeg();
-      hd.waypointShown = missionState.active() && heli.works(sim::System::Nav);
-      if (hd.waypointShown) {
-        const glm::vec2 to = missionState.steerPoint() - glm::vec2(heli.pos.x, heli.pos.z);
-        const float dist = glm::length(to), gs = glm::length(glm::vec2(heli.vel.x, heli.vel.z));
-        const float off = std::remainder(glm::degrees(std::atan2(to.x, -to.y)) - heli.headingDeg(), 360.0f);
-        const float climb = glm::degrees(std::atan2(missionState.steerAltitude() - heli.radarAltitude(), std::max(dist, 1500.0f)));
-        hd.waypointLetter = sim::MissionState::letter(missionState.waypoint());
-        hd.waypointKm = dist / 1000.0f;
-        // Seconds to it at the speed made good towards it.
-        const float closing = dist > 1.0f ? glm::dot(glm::vec2(heli.vel.x, heli.vel.z), to / dist) : 0.0f;
-        hd.waypointSeconds = closing > 5.0f && gs > 5.0f ? dist / closing : -1.0f;
-        hd.pathMarkerDeg = {off, climb * 4.0f};
-      }
-      if (hd.waypointShown) {
-        const glm::vec2 to = missionState.steerPoint() - glm::vec2(heli.pos.x, heli.pos.z);
-        hd.waypointBearing = glm::degrees(std::atan2(to.x, -to.y));
-      }
-      hd.pitchDeg = heli.pitchDeg();
-      hd.rollDeg = heli.rollDeg();
-      const sim::Controls& ctl = mirrored ? netFrame.controls : input.controls();
-      hd.cyclicX = ctl.cyclicX;
-      hd.cyclicY = ctl.cyclicY;
-      hd.cyclicKeys = mirrored ? netFrame.cyclicKeys : input.cyclicKeys();
-      hd.pedal = ctl.pedal;
-      hd.collective = ctl.collective;
-      hd.flightModel = sim::flightModelName(heli.model);
-      hd.gearDown = heli.gearDown;
-      hd.gearMoving = heli.gearPos > 0.0f && heli.gearPos < 1.0f;
-      hd.brakes = heli.brakes;
-      hd.dim = pauseDim;
-      hd.timeScale = timeScale;
-      if (arcadeRun) hd.score = arcadeScore;
-      if (replaying) {
-        hd.replay = true, hd.replayPaused = replayPaused, hd.replayTime = replayTime, hd.replayLength = replay.length();
-        hd.loopFrom = loopFrom, hd.loopTo = loopTo, hd.replaySpeed = replaySpeed;
-        hd.replayMarks.clear();
-        for (const auto& m : replay.marks()) hd.replayMarks.push_back({m.first, int(m.second)});
-        hd.replayTitle = replay.info().title;
-        for (char& c : hd.replayTitle) c = char(std::toupper(static_cast<unsigned char>(c)));
-      }
-      hd.joystick = input.joystickActive();
-      hd.message = heli.message;
-      if (usePicture) {
-        hd.displayText = displayText;
-        hd.displayRect = picture.displayRect(dw, dh, pan, lift);
-        hd.message.clear();  // shown on the text display instead
-      }
-      hd.weapon = weapons.status();
-    hd.airframe = int(std::lround(heli.damage.airframe));
-    hd.flares = enemy.flares;
-    hd.chaff = enemy.chaff;
-    hd.jammer = enemy.jammer && heli.works(sim::System::Jam);
-      if (gunnerSeat && cockpit) {
-        // Where the turret actually points (it lags the sight and stops at its limits).
-        glm::vec3 dir = orient * weapons.turretDirBody();
-        glm::vec4 clip = vpWorld * glm::vec4(cs.eye + dir * 1000.0f, 1.0f);
-        if (clip.w > 0.0f) {
-          hd.turretMark = {(clip.x / clip.w * 0.5f + 0.5f) * dw, (clip.y / clip.w * 0.5f + 0.5f) * dh};
-          hd.turretShown = true;
-        }
-      }
-      if (wso.target() >= 0) {
-        const sim::Vehicle& tv = targets.list[size_t(wso.target())];
-        hd.lasing = wso.lasing(heli, targets) && heli.works(sim::System::Las);
-        hd.r60 = weapons.selected() == sim::WeaponType::R60 && weapons.armed();
-        hd.r60Lock = hd.r60 && sim::Weapons::r60Seek(heli, targets, wso.target()) >= 0;
-        hd.target = std::string(wso.enabled() ? "WSO " : "TRK ") + sim::vehicleType(tv.kind).name;
-        if (hd.lasing) {
-          const float range = wso.range(heli, targets);
-          hd.target += " " + std::to_string(int(std::lround(range / 10.0f)) * 10);
-          // Too far for the weapon chosen: rounds wasted.
-          // (An R-60's seeker by what it is and from where: a Shahed's piston engine is faint.)
-          const float reach = weapons.selected() == sim::WeaponType::R60 ? sim::Weapons::r60LockRange(tv, heli.pos)
-                                                                           : sim::Weapons::effectiveRange(weapons.selected());
-          if (weapons.armed() && range > reach) hd.target += " FAR";
-        }
-        // A 9M114 on its way: seconds to go.
-        const float tof = weapons.missileTimeTo(wso.aimPoint(targets));
-        if (tof >= 0.0f) hd.target += " T" + std::to_string(int(std::ceil(tof)));
-        glm::vec4 clip = vpWorld * glm::vec4(wso.aimPoint(targets), 1.0f);
-        if (clip.w > 0.0f && (!cockpit || gunnerSeat || hd.headUp)) {
-          hd.targetMark = {(clip.x / clip.w * 0.5f + 0.5f) * dw, (clip.y / clip.w * 0.5f + 0.5f) * dh};
-          hd.targetShown = std::fabs(clip.x / clip.w) < 1.0f && std::fabs(clip.y / clip.w) < 1.0f;
-        }
-      } else if (wso.enabled()) {
-        hd.target = "WSO";
-      }
-      // The drone the Mi-17 called out, unless the WSO's mark is on it already.
-      if (const int cue = spotter.designated(); cue >= 0 && (cue != wso.target() || !hd.targetShown)) {
-        glm::vec4 clip = vpWorld * glm::vec4(targets.list[size_t(cue)].pos, 1.0f);
-        if (clip.w > 0.0f && std::fabs(clip.x / clip.w) < 1.0f && std::fabs(clip.y / clip.w) < 1.0f) {
-          hd.cueMark = {(clip.x / clip.w * 0.5f + 0.5f) * dw, (clip.y / clip.w * 0.5f + 0.5f) * dh};
-          hd.cueShown = true;
-        }
-      }
-      // Our other Hinds within 5 km: the AI wingman, the network game's.
-      {
-        std::vector<glm::vec3> ours;
-        if (const int w = sim::Orders::wingman(targets); w >= 0) ours.push_back(targets.list[size_t(w)].pos);
-        for (const auto& wg : wings)
-          if (wg->flying && !wg->heli.crashed) ours.push_back(wg->heli.pos);
-        if (peerFlying && !peerHeli.crashed) ours.push_back(peerHeli.pos);
-        for (const auto& o : otherHelis)
-          if (!o->crashed) ours.push_back(o->pos);
-        for (const glm::vec3& p : ours) {
-          if (glm::distance(p, heli.pos) > 5000.0f || glm::distance(p, heli.pos) < 20.0f) continue;
-          const glm::vec4 clip = vpWorld * glm::vec4(p + glm::vec3(0.0f, 1.5f, 0.0f), 1.0f);
-          if (clip.w > 0.0f && std::fabs(clip.x / clip.w) < 1.0f && std::fabs(clip.y / clip.w) < 1.0f)
-            hd.friendMarks.push_back({(clip.x / clip.w * 0.5f + 0.5f) * dw, (clip.y / clip.w * 0.5f + 0.5f) * dh});
-        }
-      }
-      if (weapons.armed()) {
-        // Weapons mode.
-        const sim::WeaponType w = weapons.selected();
-        hd.weaponsMode = true;
-        hd.sight = sim::isBomb(w) || w == sim::WeaponType::Mine ? render::HudData::Sight::Bombs
-                   : w == sim::WeaponType::Shturm ? render::HudData::Sight::Missile
-                   : w == sim::WeaponType::S5 || w == sim::WeaponType::S8 || w == sim::WeaponType::R60
-                       ? render::HudData::Sight::Rockets
-                                                                          : render::HudData::Sight::Gun;
-        // As the original names them: "TurretGun:1470", "FAB250:4".
-        std::string name = w == sim::WeaponType::YakB ? "TurretGun" : sim::weaponName(w);
-        name.erase(std::remove(name.begin(), name.end(), '-'), name.end());
-        hd.weaponLabel = name + ":" + std::to_string(weapons.rounds(w));
-        hd.minRange = sim::Weapons::minimumRange(w);
-        hd.maxRange = sim::isBomb(w) ? 3000.0f : sim::Weapons::effectiveRange(w);
-        if (wso.target() >= 0 && hd.lasing) hd.targetRange = wso.range(heli, targets);
-        if (bombComputer) {
-          hd.bombComputer = true;
-          hd.countdown = bombCountdown;
-          hd.bombLateral = (dh * 0.5f) / std::tan(fov * 0.5f) * bombLateral / bombDistance;
-        } else if (w == sim::WeaponType::Shturm && wso.target() >= 0) {
-          hd.countdown = weapons.missileTimeTo(wso.aimPoint(targets));
-        }
-      }
-      if (weapons.armed() && sim::isBomb(weapons.selected()) && cockpit && (gunnerSeat || hd.headUp)) {
-        glm::vec3 hit;
-        if (weapons.bombImpact(heli, hit)) {
-          glm::vec4 clip = vpWorld * glm::vec4(hit, 1.0f);
+        if (door) {
+          // At the door gun: its ring sight where it points, its rounds.
+          const int side = camera.doorSide;
+          hd.doorGun = std::string("GSHG ") + (side ? "RIGHT " : "LEFT ") + (weapons.doorReloading(side) ? std::string("RELOADING") : std::to_string(weapons.doorRounds(side))) +
+                       (weapons.doorGunnersFree ? "" : "  HOLD FIRE");
+          const bool mine = mirrored || ownDoor;
+          const glm::vec3 dir = mine ? sightDir : orient * weapons.doorAim(side);
+          glm::vec4 clip = vpWorld * glm::vec4(cs.eye + dir * 1000.0f, 1.0f);
           if (clip.w > 0.0f) {
-            hd.bombMark = {(clip.x / clip.w * 0.5f + 0.5f) * dw, (clip.y / clip.w * 0.5f + 0.5f) * dh};
-            hd.bombShown = std::fabs(clip.x / clip.w) < 1.0f && std::fabs(clip.y / clip.w) < 1.0f;
+            hd.doorMark = {(clip.x / clip.w * 0.5f + 0.5f) * dw, (clip.y / clip.w * 0.5f + 0.5f) * dh};
+            hd.doorMarkShown = true;
           }
         }
-      }
-      hd.time = float(simTime);
-      hd.page = page;
-      if (endAsk && !gaugesReady) hd.message = "END MISSION? Y/N";
-      if (bowmanGame) {
-        // Through his eyes only a small cross, and what he is about.
-        render::HudData bh;
-        bh.bowView = true, bh.bowCross = !bowOrbit && !bowArrow;
-        char buf[96];
-        // Drawing: where the arrow would come down, how far, and the ring of its blast round it.
-        glm::vec3 lands;
-        std::vector<glm::vec3> flight;
-        // (What its fuse would feel on the way: the Hinds, and the units within its reach.)
-        std::vector<sim::HindShape> fuseHinds;
-        std::vector<sim::UnitShape> fuseUnits;
-        bool struck = false;
-        if (bowman.state == sim::Bowman::State::Drawing) {
-          if (!heli.crashed) fuseHinds.push_back({heli.pos, heli.orient});
-          for (const auto& h : otherHelis)
-            if (!h->crashed) fuseHinds.push_back({h->pos, h->orient});
-          for (const sim::Vehicle& v : targets.list) {
-            if (v.destroyed || v.aboard || glm::distance(v.pos, bowman.pos) > 800.0f) continue;
-            const sim::VehicleType& t = sim::vehicleType(v.kind);
-            fuseUnits.push_back({glm::inverse(v.toWorld()), t.lo, t.hi, t.faces.empty() ? nullptr : &t.faces});
-          }
-        }
-        const bool landsKnown = bowman.state == sim::Bowman::State::Drawing && !bowOrbit && !bowArrow &&
-                                bowman.landing(bowman.draw, terrain, lands, &flight, fuseHinds, fuseUnits, &struck);
-        const float range = landsKnown ? glm::length(glm::vec2(lands.x - bowman.pos.x, lands.z - bowman.pos.z)) : 0.0f;
-        if (landsKnown) {
-          const auto onScreen = [&](glm::vec3 p, glm::vec2& at) {
-            const glm::vec4 clip = vpWorld * glm::vec4(p, 1.0f);
-            if (clip.w <= 0.1f) return false;
-            at = {(clip.x / clip.w * 0.5f + 0.5f) * float(dw), (clip.y / clip.w * 0.5f + 0.5f) * float(dh)};
-            return true;
-          };
-          // Its flight, in short dashes (each a tenth of a second's): drawn from a few metres to his
-          // left (straight from his eye an arc shows only as a line down the middle), coming in to
-          // where it comes down, where it does. The arrow itself goes from his bow.
-          const glm::vec3 from = flight.front(), left{-std::cos(bowman.yaw), 0.0f, -std::sin(bowman.yaw)};
-          const float span = std::max(1.0f, glm::length(glm::vec2(lands.x - from.x, lands.z - from.z)));
-          const float aside = 3.0f + 0.15f * span;
-          std::vector<glm::vec2> way;
-          for (glm::vec3 p : flight) {
-            p += left * (aside * (1.0f - std::clamp(glm::length(glm::vec2(p.x - from.x, p.z - from.z)) / span, 0.0f, 1.0f)));
-            glm::vec2 at;
-            if (!onScreen(p, at)) {
-              if (way.size() > 1) bh.bowPath.push_back(way);
-              way.clear();
-              continue;
-            }
-            way.push_back(at);
-          }
-          if (way.size() > 1) bh.bowPath.push_back(way);
-          // Anything its blast would reach: a Hind, a unit, whosever (he is on nobody's side).
-          bool hot = !heli.crashed && sim::hindDistance(lands, {heli.pos, heli.orient}) < sim::Bowman::kBlastReach;
-          for (const auto& h : otherHelis) hot = hot || (!h->crashed && sim::hindDistance(lands, {h->pos, h->orient}) < sim::Bowman::kBlastReach);
-          for (const sim::Vehicle& v : targets.list) {
-            if (hot) break;
-            if (v.destroyed || v.aboard || glm::distance(v.pos, lands) > sim::Bowman::kBlastReach + 30.0f) continue;
-            const sim::VehicleType& t = sim::vehicleType(v.kind);
-            const glm::vec3 local(glm::inverse(v.toWorld()) * glm::vec4(lands, 1.0f));
-            hot = glm::distance(local, glm::clamp(local, t.lo, t.hi)) < sim::Bowman::kBlastReach;
-          }
-          bh.bowRingHot = hot || struck;
-          constexpr int kSides = 64;
-          std::vector<glm::vec2> part;
-          for (int k = 0; k <= kSides; ++k) {
-            const float a = float(k) / float(kSides) * glm::two_pi<float>();
-            const float x = lands.x + std::cos(a) * sim::Bowman::kBlastReach, z = lands.z + std::sin(a) * sim::Bowman::kBlastReach;
-            // (Going off by something in the air: the ring level round where it would.)
-            const glm::vec4 clip = vpWorld * glm::vec4(x, struck ? lands.y : terrain.groundHeight(x, z) + 0.3f, z, 1.0f);
-            if (clip.w <= 0.1f) {
-              if (part.size() > 1) bh.bowRing.push_back(part);
-              part.clear();
-              continue;
-            }
-            part.push_back({(clip.x / clip.w * 0.5f + 0.5f) * float(dw), (clip.y / clip.w * 0.5f + 0.5f) * float(dh)});
-          }
-          if (part.size() > 1) bh.bowRing.push_back(part);
-        }
-        if (bowman.dead()) {
-          std::snprintf(buf, sizeof buf, "BACK AT THE START IN %.0f S", std::ceil(sim::Bowman::kDeadTime - bowman.deadFor));
-          bh.bowDead = "YOU ARE DEAD";
-        } else if (bowman.weapon == sim::Bowman::Weapon::M60) {
-          if (bowman.reload > 0.0f) std::snprintf(buf, sizeof buf, "M60 RELOADING   ENTER LAW");
-          else std::snprintf(buf, sizeof buf, "M60  %d   LEFT BUTTON FIRES   ENTER LAW   SPACE JUMP", bowman.belt);
-        } else if (bowman.weapon == sim::Bowman::Weapon::Law) {
-          const bool homing = bowman.rocket.hind >= 0 || bowman.rocket.unit >= 0;
-          if (bowman.rocket.flying && bowman.rocket.decoyed())
-            std::snprintf(buf, sizeof buf, bowman.rocket.flare >= 0 ? "ROCKET TOOK A FLARE" : "ROCKET LOST THE TARGET");
-          else if (bowman.rocket.flying && homing) std::snprintf(buf, sizeof buf, bowArrow ? "ROCKET LOCKED ON - ON ITS WAY" : "ROCKET LOCKED ON - ON ITS WAY   F7 FOLLOW IT");
-          else if (bowman.rocket.flying && bowArrow) std::snprintf(buf, sizeof buf, "ROCKET IN THE AIR");
-          else if (bowman.rocket.flying) std::snprintf(buf, sizeof buf, "ROCKET IN THE AIR - KEEP THE CROSS ON THE TARGET   F7 FOLLOW IT");
-          else if (bowman.lawReady > 0.0f) std::snprintf(buf, sizeof buf, "M72 LAW - NEW TUBE IN %.0f S   ENTER BOW", std::ceil(bowman.lawReady));
-          else if (bowman.locked) std::snprintf(buf, sizeof buf, "M72 LAW LOCKED - LEFT BUTTON FIRES   ENTER BOW");
-          else std::snprintf(buf, sizeof buf, "M72 LAW - HOLD A TARGET IN THE CIRCLE TO LOCK ON   ENTER BOW");
-        } else {
-          switch (bowman.state) {
-            case sim::Bowman::State::Ready: std::snprintf(buf, sizeof buf, "ARROW READY - HOLD LEFT BUTTON TO DRAW   ENTER M60   SPACE JUMP   N NEXT WAYPOINT"); break;
-            case sim::Bowman::State::Drawing:
-              if (landsKnown) std::snprintf(buf, sizeof buf, "DRAWN %.0f %%   RANGE %.0f M   RIGHT BUTTON LETS IT DOWN", bowman.draw * 100.0f, range);
-              else std::snprintf(buf, sizeof buf, "DRAWN %.0f %%   RIGHT BUTTON LETS IT DOWN", bowman.draw * 100.0f);
-              break;
-            case sim::Bowman::State::Flying: std::snprintf(buf, sizeof buf, bowArrow ? "ARROW IN THE AIR" : "ARROW IN THE AIR   F7 FOLLOW IT   ENTER M60"); break;
-            case sim::Bowman::State::Fitting: std::snprintf(buf, sizeof buf, "SCREWING ON THE WARHEAD - %.0f S   ENTER M60", std::ceil(bowman.fit)); break;
-          }
-        }
-        bh.bowInfo = buf;
-        if (bowman.weapon == sim::Bowman::Weapon::Law && !bowman.dead() && !bowOrbit && !bowArrow) {
-          // The lock cone on the screen; what it is locking on.
-          bh.lawCone = std::tan(sim::Bowman::kLockCone) / std::tan(fov * 0.5f) * float(dh) * 0.5f;
-          if (bowman.aimHind >= 0 || bowman.aimUnit >= 0) {
-            const glm::vec4 clip = vpWorld * glm::vec4(bowman.aimAt, 1.0f);
-            if (clip.w > 0.1f) {
-              bh.lawBox = {(clip.x / clip.w * 0.5f + 0.5f) * float(dw), (clip.y / clip.w * 0.5f + 0.5f) * float(dh)};
-              bh.lawLock = std::min(1.0f, bowman.aimFor / sim::Bowman::kLockTime);
+        if (camera.mode == render::ViewMode::Drone) {
+          // Flying an interceptor: its speed and battery, the enemy fliers its camera sees marked,
+          // the one picked (or locked on) bracketed.
+          hd.droneView = true;
+          const sim::Projectile* d = weapons.interceptorWatched(droneOwner());
+          char buf[96];
+          if (d)
+            std::snprintf(buf, sizeof buf, "INTERCEPTOR %.0f KM/H  BATTERY %.0f S  %d LEFT", glm::length(d->vel) * 3.6f,
+                          std::max(0.0f, sim::Weapons::kInterceptorLife - d->age), weapons.rounds(sim::WeaponType::Interceptor));
+          else
+            std::snprintf(buf, sizeof buf, "%s", simTime - droneLaunchedAt < 2.0 ? "INTERCEPTOR - LAUNCHING" : "INTERCEPTOR - SIGNAL LOST");
+          hd.droneInfo = buf;
+          hd.droneStick = droneStick;
+          hd.droneLocked = d && d->locked;
+          hd.droneKeys = hd.droneLocked ? "LOCKED - FLYING ITSELF   G NEXT INTERCEPTOR" : "B NEXT TARGET   FIRE LOCK   G LET GO";
+          std::vector<int> marked = d ? droneMarked() : std::vector<int>();
+          if (hd.droneLocked) {
+            droneSel = d->target;
+            if (droneSel >= 0 && std::find(marked.begin(), marked.end(), droneSel) == marked.end()) marked.push_back(droneSel);
+          } else if (std::find(marked.begin(), marked.end(), droneSel) == marked.end()) droneSel = marked.empty() ? -1 : marked.front();
+          // The picked one first.
+          if (const auto at = std::find(marked.begin(), marked.end(), droneSel); at != marked.end()) std::rotate(marked.begin(), at, at + 1);
+          for (int i : marked) {
+            const glm::vec4 clip = vpWorld * glm::vec4(targets.list[size_t(i)].pos, 1.0f);
+            if (clip.w <= 0.0f) continue;
+            const glm::vec2 at{(clip.x / clip.w * 0.5f + 0.5f) * dw, (clip.y / clip.w * 0.5f + 0.5f) * dh};
+            if (i == droneSel) {
+              const sim::Vehicle& v = targets.list[size_t(i)];
+              const float dist = glm::distance(v.pos, cs.eye);
+              hd.droneSelected = true;
+              hd.droneLockable = !hd.droneLocked && dist <= sim::Weapons::kInterceptorLock;
+              hd.droneMarkText = sim::vehicleType(v.kind).name + " " + std::to_string(int(std::lround(dist / 10.0f)) * 10) + " M" +
+                                 (hd.droneLocked ? "  LOCKED" : hd.droneLockable ? "  FIRE TO LOCK" : "");
+              hd.droneMarks.insert(hd.droneMarks.begin(), {at});
+            } else {
+              hd.droneMarks.push_back({at});
             }
           }
         }
-        bh.bowHealth = bowman.health / sim::Bowman::kHealth;
-        if (SDL_GetTicks64() < bowMessageUntil) bh.message = bowMessage;
-        bh.page = page;
-        bh.dim = pauseDim;
-        hd = bh;
-      }
-      if (watchedHind) {
-        const std::string k = input.watchKeyName();
-        hd.watchHint = k + " / SHIFT+" + k + " NEXT HIND    CTRL+Q " + (joining ? "LEAVE THE GAME" : "END THE MISSION");
-      }
-      // (Blood over his eyes, under what the HUD says: his health is seen through it.)
-      if (bowmanGame && bowman.blood > 0.0f) bloodView.apply(dw, dh, bowBloodSeed, bowman.blood);
-      if (!cleanShot) hud.draw(hd, dw, dh);
-      if (endAsk && gaugesReady) gauges.endMission(dw, dh);
-      if (nightVision || (camera.mode == render::ViewMode::Drone && pal.lamps > 0.2f)) nightVisionView.apply(dw, dh);
-      if (bowmanGame && (bowman.pain > 0.0f || bowman.dead())) hurtView.apply(dw, dh, 0.0f, bowman.dead() ? 0.7f : bowman.pain);
-      if (camera.mode == render::ViewMode::Drone) {
-        // Its picture over the radio: worse with the range from us (clean within 300 m, poor at 4 km).
-        const float range = droneEye != glm::vec3(0.0f) ? glm::distance(droneEye, heli.pos) : 0.0f;
-        droneFeed.apply(dw, dh, float(SDL_GetTicks64() % 600000) / 1000.0f, std::clamp((range - 300.0f) / 3700.0f, 0.0f, 1.0f));
+        // (The pilot's HUD slides down with his cockpit picture as he looks up: drawn as from his
+        // seat's default pitch, the boresight comes about where it is.)
+        hd.boresightUp = (dh * 0.5f) / std::tan(fov * 0.5f) * std::tan(usePicture && !gunnerSeat ? -camera.seatPitch() : -camera.lookPitch());
+        hd.speedKmh = heli.trueAirspeed() * 3.6f;
+        // Tail first: going against where the nose points (in space: nose up in a climb it is
+        // forwards whatever little it drifts back over the ground; sideways or still, forwards).
+        hd.backwards = glm::dot(heli.forward(), heli.vel) < -0.5f;
+        {
+          // Over the ground, in the horizontal plane of the heading (not tilted with the airframe).
+          glm::vec3 f = orient * glm::vec3(0, 0, -1);
+          glm::vec2 fh = glm::length(glm::vec2(f.x, f.z)) > 1e-3f ? glm::normalize(glm::vec2(f.x, f.z)) : glm::vec2(0, -1);
+          glm::vec2 vh{heli.vel.x, heli.vel.z};
+          hd.forwardKmh = glm::dot(vh, fh) * 3.6f;
+          hd.sideKmh = glm::dot(vh, glm::vec2(-fh.y, fh.x)) * 3.6f;
+        }
+        float radar = heli.radarAltitude();
+        hd.radarAltitude = radar < 700.0f;
+        hd.altitude = hd.radarAltitude ? radar : heli.baroAltitude();
+        hd.verticalSpeed = heli.vel.y;
+        hd.torque = heli.torque;
+        hd.rotorFree = heli.rotorFree, hd.rotorRpm = heli.rotorRpm;
+        hd.headingDeg = heli.headingDeg();
+        hd.waypointShown = missionState.active() && heli.works(sim::System::Nav);
+        if (hd.waypointShown) {
+          const glm::vec2 to = missionState.steerPoint() - glm::vec2(heli.pos.x, heli.pos.z);
+          const float dist = glm::length(to), gs = glm::length(glm::vec2(heli.vel.x, heli.vel.z));
+          const float off = std::remainder(glm::degrees(std::atan2(to.x, -to.y)) - heli.headingDeg(), 360.0f);
+          const float climb = glm::degrees(std::atan2(missionState.steerAltitude() - heli.radarAltitude(), std::max(dist, 1500.0f)));
+          hd.waypointLetter = sim::MissionState::letter(missionState.waypoint());
+          hd.waypointKm = dist / 1000.0f;
+          // Seconds to it at the speed made good towards it.
+          const float closing = dist > 1.0f ? glm::dot(glm::vec2(heli.vel.x, heli.vel.z), to / dist) : 0.0f;
+          hd.waypointSeconds = closing > 5.0f && gs > 5.0f ? dist / closing : -1.0f;
+          hd.pathMarkerDeg = {off, climb * 4.0f};
+        }
+        if (hd.waypointShown) {
+          const glm::vec2 to = missionState.steerPoint() - glm::vec2(heli.pos.x, heli.pos.z);
+          hd.waypointBearing = glm::degrees(std::atan2(to.x, -to.y));
+        }
+        hd.pitchDeg = heli.pitchDeg();
+        hd.rollDeg = heli.rollDeg();
+        const sim::Controls& ctl = mirrored ? netFrame.controls : input.controls();
+        hd.cyclicX = ctl.cyclicX;
+        hd.cyclicY = ctl.cyclicY;
+        hd.cyclicKeys = mirrored ? netFrame.cyclicKeys : input.cyclicKeys();
+        hd.pedal = ctl.pedal;
+        hd.collective = ctl.collective;
+        hd.flightModel = sim::flightModelName(heli.model);
+        hd.gearDown = heli.gearDown;
+        hd.gearMoving = heli.gearPos > 0.0f && heli.gearPos < 1.0f;
+        hd.brakes = heli.brakes;
+        hd.dim = pauseDim;
+        hd.timeScale = timeScale;
+        if (arcadeRun) hd.score = arcadeScore;
+        if (replaying) {
+          hd.replay = true, hd.replayPaused = replayPaused, hd.replayTime = replayTime, hd.replayLength = replay.length();
+          hd.loopFrom = loopFrom, hd.loopTo = loopTo, hd.replaySpeed = replaySpeed;
+          hd.replayMarks.clear();
+          for (const auto& m : replay.marks()) hd.replayMarks.push_back({m.first, int(m.second)});
+          hd.replayTitle = replay.info().title;
+          for (char& c : hd.replayTitle) c = char(std::toupper(static_cast<unsigned char>(c)));
+        }
+        hd.joystick = input.joystickActive();
+        hd.message = heli.message;
+        if (usePicture) {
+          hd.displayText = displayText;
+          hd.displayRect = picture.displayRect(dw, dh, pan, lift);
+          hd.message.clear();  // shown on the text display instead
+        }
+        hd.weapon = weapons.status();
+      hd.airframe = int(std::lround(heli.damage.airframe));
+      hd.flares = enemy.flares;
+      hd.chaff = enemy.chaff;
+      hd.jammer = enemy.jammer && heli.works(sim::System::Jam);
+        if (gunnerSeat && cockpit) {
+          // Where the turret actually points (it lags the sight and stops at its limits).
+          glm::vec3 dir = orient * weapons.turretDirBody();
+          glm::vec4 clip = vpWorld * glm::vec4(cs.eye + dir * 1000.0f, 1.0f);
+          if (clip.w > 0.0f) {
+            hd.turretMark = {(clip.x / clip.w * 0.5f + 0.5f) * dw, (clip.y / clip.w * 0.5f + 0.5f) * dh};
+            hd.turretShown = true;
+          }
+        }
+        if (wso.target() >= 0) {
+          const sim::Vehicle& tv = targets.list[size_t(wso.target())];
+          hd.lasing = wso.lasing(heli, targets) && heli.works(sim::System::Las);
+          hd.r60 = weapons.selected() == sim::WeaponType::R60 && weapons.armed();
+          hd.r60Lock = hd.r60 && sim::Weapons::r60Seek(heli, targets, wso.target()) >= 0;
+          hd.target = std::string(wso.enabled() ? "WSO " : "TRK ") + sim::vehicleType(tv.kind).name;
+          if (hd.lasing) {
+            const float range = wso.range(heli, targets);
+            hd.target += " " + std::to_string(int(std::lround(range / 10.0f)) * 10);
+            // Too far for the weapon chosen: rounds wasted.
+            // (An R-60's seeker by what it is and from where: a Shahed's piston engine is faint.)
+            const float reach = weapons.selected() == sim::WeaponType::R60 ? sim::Weapons::r60LockRange(tv, heli.pos)
+                                                                             : sim::Weapons::effectiveRange(weapons.selected());
+            if (weapons.armed() && range > reach) hd.target += " FAR";
+          }
+          // A 9M114 on its way: seconds to go.
+          const float tof = weapons.missileTimeTo(wso.aimPoint(targets));
+          if (tof >= 0.0f) hd.target += " T" + std::to_string(int(std::ceil(tof)));
+          glm::vec4 clip = vpWorld * glm::vec4(wso.aimPoint(targets), 1.0f);
+          if (clip.w > 0.0f && (!cockpit || gunnerSeat || hd.headUp)) {
+            hd.targetMark = {(clip.x / clip.w * 0.5f + 0.5f) * dw, (clip.y / clip.w * 0.5f + 0.5f) * dh};
+            hd.targetShown = std::fabs(clip.x / clip.w) < 1.0f && std::fabs(clip.y / clip.w) < 1.0f;
+          }
+        } else if (wso.enabled()) {
+          hd.target = "WSO";
+        }
+        // The drone the Mi-17 called out, unless the WSO's mark is on it already.
+        if (const int cue = spotter.designated(); cue >= 0 && (cue != wso.target() || !hd.targetShown)) {
+          glm::vec4 clip = vpWorld * glm::vec4(targets.list[size_t(cue)].pos, 1.0f);
+          if (clip.w > 0.0f && std::fabs(clip.x / clip.w) < 1.0f && std::fabs(clip.y / clip.w) < 1.0f) {
+            hd.cueMark = {(clip.x / clip.w * 0.5f + 0.5f) * dw, (clip.y / clip.w * 0.5f + 0.5f) * dh};
+            hd.cueShown = true;
+          }
+        }
+        // Our other Hinds within 5 km: the AI wingman, the network game's.
+        {
+          std::vector<glm::vec3> ours;
+          if (const int w = sim::Orders::wingman(targets); w >= 0) ours.push_back(targets.list[size_t(w)].pos);
+          for (const auto& wg : wings)
+            if (wg->flying && !wg->heli.crashed) ours.push_back(wg->heli.pos);
+          if (peerFlying && !peerHeli.crashed) ours.push_back(peerHeli.pos);
+          for (const auto& o : otherHelis)
+            if (!o->crashed) ours.push_back(o->pos);
+          for (const glm::vec3& p : ours) {
+            if (glm::distance(p, heli.pos) > 5000.0f || glm::distance(p, heli.pos) < 20.0f) continue;
+            const glm::vec4 clip = vpWorld * glm::vec4(p + glm::vec3(0.0f, 1.5f, 0.0f), 1.0f);
+            if (clip.w > 0.0f && std::fabs(clip.x / clip.w) < 1.0f && std::fabs(clip.y / clip.w) < 1.0f)
+              hd.friendMarks.push_back({(clip.x / clip.w * 0.5f + 0.5f) * dw, (clip.y / clip.w * 0.5f + 0.5f) * dh});
+          }
+        }
+        if (weapons.armed()) {
+          // Weapons mode.
+          const sim::WeaponType w = weapons.selected();
+          hd.weaponsMode = true;
+          hd.sight = sim::isBomb(w) || w == sim::WeaponType::Mine ? render::HudData::Sight::Bombs
+                     : w == sim::WeaponType::Shturm ? render::HudData::Sight::Missile
+                     : w == sim::WeaponType::S5 || w == sim::WeaponType::S8 || w == sim::WeaponType::R60
+                         ? render::HudData::Sight::Rockets
+                                                                            : render::HudData::Sight::Gun;
+          // As the original names them: "TurretGun:1470", "FAB250:4".
+          std::string name = w == sim::WeaponType::YakB ? "TurretGun" : sim::weaponName(w);
+          name.erase(std::remove(name.begin(), name.end(), '-'), name.end());
+          hd.weaponLabel = name + ":" + std::to_string(weapons.rounds(w));
+          hd.minRange = sim::Weapons::minimumRange(w);
+          hd.maxRange = sim::isBomb(w) ? 3000.0f : sim::Weapons::effectiveRange(w);
+          if (wso.target() >= 0 && hd.lasing) hd.targetRange = wso.range(heli, targets);
+          if (bombComputer) {
+            hd.bombComputer = true;
+            hd.countdown = bombCountdown;
+            hd.bombLateral = (dh * 0.5f) / std::tan(fov * 0.5f) * bombLateral / bombDistance;
+          } else if (w == sim::WeaponType::Shturm && wso.target() >= 0) {
+            hd.countdown = weapons.missileTimeTo(wso.aimPoint(targets));
+          }
+        }
+        if (weapons.armed() && sim::isBomb(weapons.selected()) && cockpit && (gunnerSeat || hd.headUp)) {
+          glm::vec3 hit;
+          if (weapons.bombImpact(heli, hit)) {
+            glm::vec4 clip = vpWorld * glm::vec4(hit, 1.0f);
+            if (clip.w > 0.0f) {
+              hd.bombMark = {(clip.x / clip.w * 0.5f + 0.5f) * dw, (clip.y / clip.w * 0.5f + 0.5f) * dh};
+              hd.bombShown = std::fabs(clip.x / clip.w) < 1.0f && std::fabs(clip.y / clip.w) < 1.0f;
+            }
+          }
+        }
+        hd.time = float(simTime);
+        hd.page = page;
+        if (endAsk && !gaugesReady) hd.message = "END MISSION? Y/N";
+        if (bowmanGame) {
+          // Through his eyes only a small cross, and what he is about.
+          render::HudData bh;
+          bh.infinityX = hd.infinityX;
+          bh.bowView = true, bh.bowCross = !bowOrbit && !bowArrow;
+          char buf[96];
+          // Drawing: where the arrow would come down, how far, and the ring of its blast round it.
+          glm::vec3 lands;
+          std::vector<glm::vec3> flight;
+          // (What its fuse would feel on the way: the Hinds, and the units within its reach.)
+          std::vector<sim::HindShape> fuseHinds;
+          std::vector<sim::UnitShape> fuseUnits;
+          bool struck = false;
+          if (bowman.state == sim::Bowman::State::Drawing) {
+            if (!heli.crashed) fuseHinds.push_back({heli.pos, heli.orient});
+            for (const auto& h : otherHelis)
+              if (!h->crashed) fuseHinds.push_back({h->pos, h->orient});
+            for (const sim::Vehicle& v : targets.list) {
+              if (v.destroyed || v.aboard || glm::distance(v.pos, bowman.pos) > 800.0f) continue;
+              const sim::VehicleType& t = sim::vehicleType(v.kind);
+              fuseUnits.push_back({glm::inverse(v.toWorld()), t.lo, t.hi, t.faces.empty() ? nullptr : &t.faces});
+            }
+          }
+          const bool landsKnown = bowman.state == sim::Bowman::State::Drawing && !bowOrbit && !bowArrow &&
+                                  bowman.landing(bowman.draw, terrain, lands, &flight, fuseHinds, fuseUnits, &struck);
+          const float range = landsKnown ? glm::length(glm::vec2(lands.x - bowman.pos.x, lands.z - bowman.pos.z)) : 0.0f;
+          if (landsKnown) {
+            const auto onScreen = [&](glm::vec3 p, glm::vec2& at) {
+              const glm::vec4 clip = vpWorld * glm::vec4(p, 1.0f);
+              if (clip.w <= 0.1f) return false;
+              at = {(clip.x / clip.w * 0.5f + 0.5f) * float(dw), (clip.y / clip.w * 0.5f + 0.5f) * float(dh)};
+              return true;
+            };
+            // Its flight, in short dashes (each a tenth of a second's): drawn from a few metres to his
+            // left (straight from his eye an arc shows only as a line down the middle), coming in to
+            // where it comes down, where it does. The arrow itself goes from his bow.
+            const glm::vec3 from = flight.front(), left{-std::cos(bowman.yaw), 0.0f, -std::sin(bowman.yaw)};
+            const float span = std::max(1.0f, glm::length(glm::vec2(lands.x - from.x, lands.z - from.z)));
+            const float aside = 3.0f + 0.15f * span;
+            std::vector<glm::vec2> way;
+            for (glm::vec3 p : flight) {
+              p += left * (aside * (1.0f - std::clamp(glm::length(glm::vec2(p.x - from.x, p.z - from.z)) / span, 0.0f, 1.0f)));
+              glm::vec2 at;
+              if (!onScreen(p, at)) {
+                if (way.size() > 1) bh.bowPath.push_back(way);
+                way.clear();
+                continue;
+              }
+              way.push_back(at);
+            }
+            if (way.size() > 1) bh.bowPath.push_back(way);
+            // Anything its blast would reach: a Hind, a unit, whosever (he is on nobody's side).
+            bool hot = !heli.crashed && sim::hindDistance(lands, {heli.pos, heli.orient}) < sim::Bowman::kBlastReach;
+            for (const auto& h : otherHelis) hot = hot || (!h->crashed && sim::hindDistance(lands, {h->pos, h->orient}) < sim::Bowman::kBlastReach);
+            for (const sim::Vehicle& v : targets.list) {
+              if (hot) break;
+              if (v.destroyed || v.aboard || glm::distance(v.pos, lands) > sim::Bowman::kBlastReach + 30.0f) continue;
+              const sim::VehicleType& t = sim::vehicleType(v.kind);
+              const glm::vec3 local(glm::inverse(v.toWorld()) * glm::vec4(lands, 1.0f));
+              hot = glm::distance(local, glm::clamp(local, t.lo, t.hi)) < sim::Bowman::kBlastReach;
+            }
+            bh.bowRingHot = hot || struck;
+            constexpr int kSides = 64;
+            std::vector<glm::vec2> part;
+            for (int k = 0; k <= kSides; ++k) {
+              const float a = float(k) / float(kSides) * glm::two_pi<float>();
+              const float x = lands.x + std::cos(a) * sim::Bowman::kBlastReach, z = lands.z + std::sin(a) * sim::Bowman::kBlastReach;
+              // (Going off by something in the air: the ring level round where it would.)
+              const glm::vec4 clip = vpWorld * glm::vec4(x, struck ? lands.y : terrain.groundHeight(x, z) + 0.3f, z, 1.0f);
+              if (clip.w <= 0.1f) {
+                if (part.size() > 1) bh.bowRing.push_back(part);
+                part.clear();
+                continue;
+              }
+              part.push_back({(clip.x / clip.w * 0.5f + 0.5f) * float(dw), (clip.y / clip.w * 0.5f + 0.5f) * float(dh)});
+            }
+            if (part.size() > 1) bh.bowRing.push_back(part);
+          }
+          if (bowman.dead()) {
+            std::snprintf(buf, sizeof buf, "BACK AT THE START IN %.0f S", std::ceil(sim::Bowman::kDeadTime - bowman.deadFor));
+            bh.bowDead = "YOU ARE DEAD";
+          } else if (bowman.weapon == sim::Bowman::Weapon::M60) {
+            if (bowman.reload > 0.0f) std::snprintf(buf, sizeof buf, "M60 RELOADING   ENTER LAW");
+            else std::snprintf(buf, sizeof buf, "M60  %d   LEFT BUTTON FIRES   ENTER LAW   SPACE JUMP", bowman.belt);
+          } else if (bowman.weapon == sim::Bowman::Weapon::Law) {
+            const bool homing = bowman.rocket.hind >= 0 || bowman.rocket.unit >= 0;
+            if (bowman.rocket.flying && bowman.rocket.decoyed())
+              std::snprintf(buf, sizeof buf, bowman.rocket.flare >= 0 ? "ROCKET TOOK A FLARE" : "ROCKET LOST THE TARGET");
+            else if (bowman.rocket.flying && homing) std::snprintf(buf, sizeof buf, bowArrow ? "ROCKET LOCKED ON - ON ITS WAY" : "ROCKET LOCKED ON - ON ITS WAY   F7 FOLLOW IT");
+            else if (bowman.rocket.flying && bowArrow) std::snprintf(buf, sizeof buf, "ROCKET IN THE AIR");
+            else if (bowman.rocket.flying) std::snprintf(buf, sizeof buf, "ROCKET IN THE AIR - KEEP THE CROSS ON THE TARGET   F7 FOLLOW IT");
+            else if (bowman.lawReady > 0.0f) std::snprintf(buf, sizeof buf, "M72 LAW - NEW TUBE IN %.0f S   ENTER BOW", std::ceil(bowman.lawReady));
+            else if (bowman.locked) std::snprintf(buf, sizeof buf, "M72 LAW LOCKED - LEFT BUTTON FIRES   ENTER BOW");
+            else std::snprintf(buf, sizeof buf, "M72 LAW - HOLD A TARGET IN THE CIRCLE TO LOCK ON   ENTER BOW");
+          } else {
+            switch (bowman.state) {
+              case sim::Bowman::State::Ready: std::snprintf(buf, sizeof buf, "ARROW READY - HOLD LEFT BUTTON TO DRAW   ENTER M60   SPACE JUMP   N NEXT WAYPOINT"); break;
+              case sim::Bowman::State::Drawing:
+                if (landsKnown) std::snprintf(buf, sizeof buf, "DRAWN %.0f %%   RANGE %.0f M   RIGHT BUTTON LETS IT DOWN", bowman.draw * 100.0f, range);
+                else std::snprintf(buf, sizeof buf, "DRAWN %.0f %%   RIGHT BUTTON LETS IT DOWN", bowman.draw * 100.0f);
+                break;
+              case sim::Bowman::State::Flying: std::snprintf(buf, sizeof buf, bowArrow ? "ARROW IN THE AIR" : "ARROW IN THE AIR   F7 FOLLOW IT   ENTER M60"); break;
+              case sim::Bowman::State::Fitting: std::snprintf(buf, sizeof buf, "SCREWING ON THE WARHEAD - %.0f S   ENTER M60", std::ceil(bowman.fit)); break;
+            }
+          }
+          bh.bowInfo = buf;
+          if (bowman.weapon == sim::Bowman::Weapon::Law && !bowman.dead() && !bowOrbit && !bowArrow) {
+            // The lock cone on the screen; what it is locking on.
+            bh.lawCone = std::tan(sim::Bowman::kLockCone) / std::tan(fov * 0.5f) * float(dh) * 0.5f;
+            if (bowman.aimHind >= 0 || bowman.aimUnit >= 0) {
+              const glm::vec4 clip = vpWorld * glm::vec4(bowman.aimAt, 1.0f);
+              if (clip.w > 0.1f) {
+                bh.lawBox = {(clip.x / clip.w * 0.5f + 0.5f) * float(dw), (clip.y / clip.w * 0.5f + 0.5f) * float(dh)};
+                bh.lawLock = std::min(1.0f, bowman.aimFor / sim::Bowman::kLockTime);
+              }
+            }
+          }
+          bh.bowHealth = bowman.health / sim::Bowman::kHealth;
+          if (SDL_GetTicks64() < bowMessageUntil) bh.message = bowMessage;
+          bh.page = page;
+          bh.dim = pauseDim;
+          hd = bh;
+        }
+        if (watchedHind) {
+          const std::string k = input.watchKeyName();
+          hd.watchHint = k + " / SHIFT+" + k + " NEXT HIND    CTRL+Q " + (joining ? "LEAVE THE GAME" : "END THE MISSION");
+        }
+        // (Blood over his eyes, under what the HUD says: his health is seen through it.)
+        if (bowmanGame && bowman.blood > 0.0f) bloodView.apply(dw, dh, bowBloodSeed, bowman.blood);
+        if (!cleanShot) hud.draw(hd, dw, dh);
+        if (endAsk && gaugesReady) gauges.endMission(dw, dh);
+        if (nightVision || (camera.mode == render::ViewMode::Drone && pal.lamps > 0.2f)) nightVisionView.apply(dw, dh);
+        if (bowmanGame && (bowman.pain > 0.0f || bowman.dead())) hurtView.apply(dw, dh, 0.0f, bowman.dead() ? 0.7f : bowman.pain);
+        if (camera.mode == render::ViewMode::Drone) {
+          // Its picture over the radio: worse with the range from us (clean within 300 m, poor at 4 km).
+          const float range = droneEye != glm::vec3(0.0f) ? glm::distance(droneEye, heli.pos) : 0.0f;
+          droneFeed.apply(dw, dh, feedTime, std::clamp((range - 300.0f) / 3700.0f, 0.0f, 1.0f));
+        }
       }
     }
+
+    stereo.present(shotFbo, dw, dh, planning, planning || replaying ? stereoMouse(dw, dh) : glm::vec2(-1.0f));
 
     sound.update(frameDt, heard, heli, weapons, enemy);
     sound.duckMusic(sound.speaking());  // (the debriefing's tune under its speech)
@@ -5775,6 +5860,7 @@ int main(int argc, char** argv) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
           if (ev.type == SDL_QUIT) asking = false, quitAll = true;
+          if (stereoKey(ev)) continue;
           if (ev.type != SDL_KEYDOWN || ev.key.repeat) continue;
           const SDL_Scancode sc = ev.key.keysym.scancode;
           if (sc == SDL_SCANCODE_Y || sc == SDL_SCANCODE_Z || sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) keep = true, asking = false;  // Z: Y on a Czech keyboard
@@ -5784,6 +5870,7 @@ int main(int argc, char** argv) {
         SDL_GL_GetDrawableSize(window, &dw, &dh);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, dw, dh);
+        stereo.begin(0, dw, dh);
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         if (waitHudReady) {
@@ -5792,6 +5879,7 @@ int main(int argc, char** argv) {
           hd.page = {"THE FLIGHT WAS RECORDED", title + " - " + len, "", "SAVE THE REPLAY IN THE PILOT'S LOG? Y / N"};
           waitHud.draw(hd, dw, dh);
         }
+        stereo.present(0, dw, dh, true);
         SDL_GL_SwapWindow(window);
         if (!SDL_GL_GetSwapInterval()) SDL_Delay(15);
       }

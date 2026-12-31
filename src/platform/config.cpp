@@ -31,6 +31,9 @@ const Default kDefaults[] = {
     {"video", "vsync", "1"},
     {"video", "ui_scale", "2"},  // the mission planning screen: window pixels to its pixel at any window size (0: fitted)
     {"video", "msaa", "4"},
+    {"video", "stereo", "off"},        // for a 3D television: sbs (side by side), tab (top and bottom)
+    {"video", "stereo_depth", "2.5"},  // how far apart the eyes' pictures are at infinity, % of the width
+    {"video", "stereo_swap", "0"},     // the eyes the other way round
     {"video", "fov", "65"},
     {"video", "view_distance", "16000"},
     {"flight", "model", "stable"},

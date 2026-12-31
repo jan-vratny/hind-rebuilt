@@ -206,6 +206,32 @@ void main() {
 }
 )";
 
+// An eye's picture squeezed into its half of the 3D television's (Stereo), with the mouse's arrow:
+// uCursor its tip in the picture's pixels, y down (negative: none), uCursorSize its scale.
+inline const char* kStereoFS = R"(#version 330 core
+in vec2 vNdc;
+uniform sampler2D uImage;
+uniform vec2 uSize, uCursor;
+uniform float uCursorSize;
+out vec4 fragColor;
+// Inside the arrow: its left edge upright, 18 high, its head's right corner at 12, 12.
+float arrow(vec2 p, float grow) {
+  bool head = p.x > -grow && p.y > p.x - 1.5 * grow && p.y < 18.0 - p.x * 0.5 + grow && p.x < 12.0 + grow;
+  bool cut = p.y > 12.5 + grow && p.x > 5.0 + grow - 0.0;
+  return head && !cut ? 1.0 : 0.0;
+}
+void main() {
+  vec2 uv = vNdc * 0.5 + 0.5;
+  vec3 c = texture(uImage, uv).rgb;
+  if (uCursor.x >= 0.0) {
+    vec2 p = (vec2(uv.x, 1.0 - uv.y) * uSize - uCursor) / uCursorSize;
+    c = mix(c, vec3(0.0), arrow(p, 1.2));
+    c = mix(c, vec3(0.95), arrow(p, 0.0));
+  }
+  fragColor = vec4(c, 1.0);
+}
+)";
+
 // Night vision over the finished frame (full-screen triangle of kSkyVS): brightness L turns
 // (0, 40/255 + L, 40/255 + L), as on the original's screen.
 // The lone bowman's fall: red before his eyes, as strong as uAmount (dark, not bright).

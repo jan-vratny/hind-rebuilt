@@ -173,19 +173,19 @@ void Hud::drawReplay(const HudData& d, int w, int h) {
 void Hud::drawDroneView(const HudData& d, int w, int h) {
   // The drone camera's marks: corners of its frame, a cross with a gap in the middle, its readout
   // at the top, the flier nearest ahead in brackets with its name and range.
-  const float s = h / 1080.0f, cx = w * 0.5f, cy = h * 0.5f;
+  const float s = h / 1080.0f, mid = w * 0.5f, cx = mid + d.infinityX, cy = h * 0.5f;
   color_ = kGreen;
   const float fx = w * 0.42f, fy = h * 0.4f, k = 40.0f * s;
   for (float sx : {-1.0f, 1.0f})
     for (float sy : {-1.0f, 1.0f}) {
-      const glm::vec2 c{cx + sx * fx, cy + sy * fy};
+      const glm::vec2 c{mid + sx * fx, cy + sy * fy};
       line(c, c - glm::vec2(sx * k, 0.0f));
       line(c, c - glm::vec2(0.0f, sy * k));
     }
   for (const glm::vec2 dir : {glm::vec2(1, 0), glm::vec2(-1, 0), glm::vec2(0, 1), glm::vec2(0, -1)})
     line(glm::vec2(cx, cy) + dir * 8.0f * s, glm::vec2(cx, cy) + dir * 30.0f * s);
-  text(d.droneInfo, {cx, h - 70.0f * s}, 24.0f * s, 0);
-  text(d.droneKeys, {cx, h - 100.0f * s}, 20.0f * s, 0);
+  text(d.droneInfo, {mid, h - 70.0f * s}, 24.0f * s, 0);
+  text(d.droneKeys, {mid, h - 100.0f * s}, 20.0f * s, 0);
   if (!d.droneLocked) {
     // The mouse's stick: its travel a ring round the cross, a small diamond where it is held.
     const float r = 110.0f * s, q = 7.0f * s;
@@ -274,7 +274,7 @@ void Hud::draw(const HudData& d, int w, int h) {
   }
   if (d.bowView) {
     const float s = h / 1080.0f;
-    const glm::vec2 c{w * 0.5f, h * 0.5f};
+    const glm::vec2 c{w * 0.5f + d.infinityX, h * 0.5f};
     color_ = kGreen * glm::vec4(1.0f, 1.0f, 1.0f, 0.6f);
     if (d.bowCross)
       for (const glm::vec2 dir : {glm::vec2(1, 0), glm::vec2(-1, 0), glm::vec2(0, 1), glm::vec2(0, -1)})
@@ -319,7 +319,7 @@ void Hud::draw(const HudData& d, int w, int h) {
       thick_ = thick;
     }
     color_ = kGreen;
-    text(d.bowInfo, {c.x, 60.0f * s}, 24.0f * s, 0);
+    text(d.bowInfo, {w * 0.5f, 60.0f * s}, 24.0f * s, 0);
     if (d.bowHealth >= 0.0f) {
       // His health, bottom left: a bar, green, amber below a half, red below a quarter.
       const glm::vec2 at{40.0f * s, 110.0f * s}, size{260.0f * s, 16.0f * s};
@@ -332,7 +332,7 @@ void Hud::draw(const HudData& d, int w, int h) {
     }
     if (!d.bowDead.empty()) {
       color_ = glm::vec4(1.0f, 0.25f, 0.2f, 0.95f);
-      text(d.bowDead, c, 40.0f * s, 0);
+      text(d.bowDead, {w * 0.5f, h * 0.5f}, 40.0f * s, 0);
       color_ = kGreen;
     }
   } else if (d.droneView) drawDroneView(d, w, h);
@@ -450,7 +450,7 @@ void Hud::drawCockpitHud(const HudData& d, int w, int h) {
   // Sized to the collimator glass above the instrument panel and centred on the aircraft's axis.
   const float s = h / 1080.0f * 0.6f;
   const bool rotorBad = d.rotorFree && (d.rotorRpm < 90.0f || d.rotorRpm > 112.0f);
-  const glm::vec2 c{w * 0.5f, h * 0.5f + d.boresightUp};
+  const glm::vec2 c{w * 0.5f + d.infinityX, h * 0.5f + d.boresightUp};
   const float focal = (h * 0.5f) / std::tan(d.fovY * 0.5f);
   color_ = kGreen;
 
@@ -697,7 +697,7 @@ void Hud::drawTargetBox(const HudData& d, float s) {
 void Hud::drawGunnerSight(const HudData& d, int w, int h) {
   // Helmet mounted sight: the targeting circle stays in the middle of the view.
   const float s = h / 1080.0f;
-  const glm::vec2 c{w * 0.5f, h * 0.5f};
+  const glm::vec2 c{w * 0.5f + d.infinityX, h * 0.5f};
   color_ = kGreen;
   if (d.weaponsMode) {
     // Weapons mode, as in the original: a cross in the middle, speed and altitude above, the

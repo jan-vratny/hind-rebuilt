@@ -17,6 +17,7 @@ struct HudData {
   bool black = false;   // I: the symbols black instead of green (against a bright sky), as in the original
   float hudShiftX = 0;  // pixels the collimator glass has slid sideways with the cockpit picture
   float hudShiftY = 0;  // ... and up (negative: down, as the pilot looks up)
+  float infinityX = 0;  // 3D television: how far aside (pixels) this eye sees what is infinitely far ahead
   float fovY = 1.13f;   // radians, for a conformal horizon line
   float boresightUp = 0.0f;  // how far the aircraft's axis is above the screen centre, pixels
   float speedKmh = 0, altitude = 0, verticalSpeed = 0, torque = 0;

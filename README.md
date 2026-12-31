@@ -47,6 +47,7 @@ and additions are on the way.
   - [Flight models](#flight-models)
 - [HUD in navigation mode](#hud-in-navigation-mode)
 - [HUD in weapon mode](#hud-in-weapon-mode)
+- [3D television](#3d-television)
 - [Configuration](#configuration)
 - [Developer options](#developer-options)
 - [Structure](#structure)
@@ -946,12 +947,16 @@ flight returns you to the menu.
 stays at "WAITING FOR THE PILOT'S GAME" (after a while "NO ANSWER: A FIREWALL…" appears), a
 firewall blocks them on the computer that receives nothing. On Windows, allow the game at least
 private networks (see [For Windows](#for-windows)). On Linux with ufw (Ubuntu, Mint), open the
-ports to the local network like this (adjust the network's address to yours):
+ports on the network interface like this (replace `wlp2s0` with yours, `ip -br addr` lists them):
 
 ```sh
-sudo ufw allow from 192.168.1.0/24 to any port 7024 proto udp
-sudo ufw allow from 192.168.1.0/24 to any port 7024:7033 proto tcp
+sudo ufw allow in on wlp2s0 to any port 7024 proto udp
+sudo ufw allow in on wlp2s0 to any port 7024:7033 proto tcp
 ```
+
+When you play over both Wi-Fi and cable, add both lines for each interface. The rules do not depend
+on addresses, so they keep working after you move to another network, but they apply in every
+network you connect to through that interface.
 
 With firewalld (Fedora): `sudo firewall-cmd --permanent --add-port=7024/udp --add-port=7024-7033/tcp`
 and `sudo firewall-cmd --reload`.
@@ -1301,6 +1306,8 @@ The mission is done when you touch down in one piece with the engines disengaged
 | Backspace, Ctrl+R | back to the start (the airfield) |
 | D | cargo doors open / close (troop drop and evacuation). With door guns in the air instead: the door gunners fire on their own (free fire, the default) or hold fire: their guns then fire only by hand, in F4 or by the gunner over the network. At the doors the state is shown next to the ammunition ("HOLD FIRE") |
 | F11 | full screen |
+| Ctrl+F11 | picture for a 3D television: off → side by side (SBS) → top and bottom (TAB) |
+| Ctrl+PageUp / PageDown, Ctrl+Home | in 3D: more / less depth, swap the eyes |
 | F1 | screenshot: saved as a BMP into `Hind` in the Pictures folder (on Linux `~/Pictures/Hind` or its localised name, on Windows `Pictures\Hind` in the user's profile; the `screenshots` option in `[data]` sends it elsewhere). The game briefly says SCREENSHOT SAVED |
 | Ctrl+J | joystick on/off |
 | Alt+J | recalibrate the joystick's centre |
@@ -1439,6 +1446,20 @@ After the original's manual (fig. 5.3 and 8.0) and its screenshots:
   right a countdown. Hold the trigger; the bomb drops when the countdown reaches zero;
 - for the 9M114 a countdown to impact.
 
+## 3D television
+
+The game can draw a picture for each eye and send both over ordinary HDMI in one 1920×1080 picture:
+
+1. Set the television as a 1920×1080, 60 Hz display and turn off its cropping of the edges (overscan).
+2. Start the game with `--fullscreen --stereo tab` or `--stereo sbs`, or press Ctrl+F11 in it.
+   TAB suits passive televisions (light glasses without a battery), SBS the active ones (glasses with a battery).
+3. Switch the television to the same 3D format with its remote control and put the glasses on.
+4. Set the depth with Ctrl+PageUp / PageDown. If it hurts or near things look far away, swap the eyes with Ctrl+Home.
+
+The cockpit is a flat picture at the screen with the world behind it; the HUD lies as far as the
+targets. The menus and the planning are flat. The keys work for this run only: the console prints
+the lines for `hind.ini`. The scene is drawn twice, so the game needs more of the graphics card.
+
 ## Configuration
 
 On the first start `~/.config/hind/hind.ini` is created (if `./hind.ini` exists in the current
@@ -1455,6 +1476,9 @@ Comments start with `;` or `#`.
 | `display` | (empty) | monitor for the window: `left` / `right` = leftmost / rightmost, a number = SDL display, empty = by the system |
 | `vsync` | 1 | sync to the monitor's refresh rate |
 | `msaa` | 4 | antialiasing (number of samples, 0 = off) |
+| `stereo` | off | picture for a 3D television: `sbs` = side by side, `tab` = top and bottom (see “3D television” above) |
+| `stereo_depth` | 2.5 | depth: how far apart the two eyes see the most distant things, % of the picture's width (0–5) |
+| `stereo_swap` | 0 | 1 = the eyes the other way round |
 | `fov` | 65 | vertical field of view in degrees |
 | `view_distance` | 16000 | view distance in metres, beyond is fog |
 | `ui_scale` | 2 | mission planning: window pixels to a pixel of the original (0 = fitted to the window) |
@@ -1626,6 +1650,16 @@ An older `hind.ini` with a mission number (`afghan = 5`) continues from that mis
 The axes are easiest to set in Preferences (learning the axes by movement). Two identical
 devices are told apart by the suffix "#2".
 
+Pedals without buttons (such as the Thrustmaster T-Rudder) are taken for an accelerometer by
+Linux. The game finds them all the same, but they have to be plugged in before it starts. To plug
+them in at any time (and to have other games see them), put this rule for udev into
+`/etc/udev/rules.d/69-hind-pedals.rules` (the numbers are those `lsusb` shows; here the T-Rudder's),
+run `sudo udevadm control --reload` and plug the pedals in again:
+
+```
+SUBSYSTEM=="input", ATTRS{idVendor}=="044f", ATTRS{idProduct}=="b679", ENV{ID_INPUT_ACCELEROMETER}="", ENV{ID_INPUT_JOYSTICK}="1"
+```
+
 At start the controllers found and their axes are printed to the console. A gamepad with an
 SDL mapping is controlled (until you set the axes in Preferences) like this: the left stick is
 the cyclic, the right stick X the pedals, the triggers and the right stick Y change the
@@ -1760,6 +1794,7 @@ collective. Fire with the A button.
   640×480 coordinates with the original's font
 - `src/gamedata/picture.*`: reading the original's pictures (IFF PBM from Deluxe Paint, `*.LBM`),
   palettes (`*.RGB`) and small headerless pictures (`*.640`).
+- `src/render/stereo.*`: the two eyes' pictures for a 3D television (SBS, TAB)
 - `src/render/overlay.*`: the original game's cockpits (`COCKPITS/PILOT.LBM`, `GUNNER.LBM`) over
   the 3D world. Each picture is a 1920×480 panorama of three views: left, ahead and right. The
   windows have colour index 0 and are transparent. Looking to the sides, the picture slides as

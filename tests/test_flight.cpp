@@ -24,6 +24,7 @@
 #include "net/link.hpp"
 #include "net/mirror.hpp"
 #include "net/replay.hpp"
+#include "platform/axis_rest.hpp"
 #include "platform/door_gun.hpp"
 #include "render/daylight.hpp"
 #include "sim/mission.hpp"
@@ -3142,6 +3143,16 @@ int main(int argc, char** argv) {
     check(door::pickMain({"T.16000M", "Pedals"}, "", 5, pattern) == 1, "mount: device index stays in range without a mount", 0.0f);
     check(door::pickMain({}, "", 0, pattern) == -1, "mount: no devices, no main device", 0.0f);
     check(door::pickMain(gunFirst, "Hind GSG Door Gun", 0, pattern) == 0, "mount: named as the main device, it is", 0.0f);
+  }
+  {
+    // Pedals untouched so far: the brakes jump to their stops with the rudder's first move.
+    std::vector<float> rest = {0.0f, 0.0f, 0.0f};
+    bool s = platform::joy::spoken(false, rest, {0.0f, 0.0f, 0.0f});
+    check(!s, "learning axes: an untouched device has not spoken", 0.0f);
+    s = platform::joy::spoken(s, rest, {-1.0f, -1.0f, 0.05f});
+    check(s && rest[0] == -1.0f && rest[2] == 0.05f, "learning axes: the first report is where the axes rest", rest[0]);
+    s = platform::joy::spoken(s, rest, {-1.0f, -1.0f, 0.9f});
+    check(s && rest[2] == 0.05f, "learning axes: after it a move is a move", rest[2]);
   }
   {
     // A drone shot down falls on along its way, the nose along its path, spinning once a second

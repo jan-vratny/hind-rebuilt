@@ -2,7 +2,15 @@
 
 #include <algorithm>
 #include <cmath>
+#ifdef __linux__
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
+#endif
 
+#include "platform/axis_rest.hpp"
 #include "platform/door_gun.hpp"
 
 namespace platform::joy {
@@ -15,11 +23,49 @@ const char* const kLabels[kControls] = {"Stick left-right", "Stick fore-aft", "C
 const float kSign[kControls] = {1.0f, -1.0f, -1.0f, 1.0f, 1.0f, -1.0f};
 const int kDefaultAxis[kControls] = {0, 1, 2, 3, -1, -1};
 
+#ifdef __linux__
+std::string firstLine(const std::filesystem::path& p) {
+  std::ifstream f(p);
+  std::string s;
+  std::getline(f, s);
+  return s;
+}
+
+// A USB joystick device without a button, not a real accelerometer, that udev does not call a joystick.
+bool overlooked(const std::filesystem::path& sys) {
+  if (firstLine(sys / "device/id/bustype") != "0003") return false;
+  const std::string keys = firstLine(sys / "device/capabilities/key");
+  if (keys.empty() || keys.find_first_not_of("0 ") != std::string::npos) return false;
+  const unsigned long props = std::strtoul(firstLine(sys / "device/properties").c_str(), nullptr, 16);
+  if (props & (1ul << 6)) return false;  // INPUT_PROP_ACCELEROMETER
+  std::ifstream udev("/run/udev/data/c" + firstLine(sys / "dev"));
+  if (!udev) return false;  // no udev: SDL looks for itself
+  for (std::string l; std::getline(udev, l);)
+    if (l == "E:ID_INPUT_JOYSTICK=1") return false;
+  return true;
+}
+#endif
+
 }  // namespace
 
 const char* key(Control c) { return kKeys[c]; }
 const char* label(Control c) { return kLabels[c]; }
 float sign(Control c) { return kSign[c]; }
+
+void addOverlooked() {
+#ifdef __linux__
+  if (std::getenv("SDL_JOYSTICK_DEVICE")) return;
+  std::string paths;
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it("/sys/class/input", ec), end; !ec && it != end; it.increment(ec)) {
+    const std::string node = it->path().filename().string(), dev = "/dev/input/" + node;
+    if (node.rfind("js", 0) != 0 || !overlooked(it->path()) || access(dev.c_str(), R_OK) != 0) continue;
+    std::printf("Not a joystick to the system, added: %s (%s)\n", firstLine(it->path() / "device/name").c_str(), dev.c_str());
+    paths += (paths.empty() ? "" : ":") + dev;
+  }
+  if (!paths.empty()) SDL_SetHint(SDL_HINT_JOYSTICK_DEVICE, paths.c_str());
+#endif
+}
 
 Map load(const Config& cfg) {
   Map m;
@@ -107,7 +153,12 @@ int Devices::sdlIndex(int i) const {
 int Devices::main(const Map& map) const {
   std::vector<std::string> names;
   for (const Device& d : list_) names.push_back(d.name);
-  return door::pickMain(names, map.deviceName, map.device, map.doorDevice);
+  const int at = door::pickMain(names, map.deviceName, map.device, map.doorDevice);
+  // Pedals have nothing to fire with: the main one only when chosen by name, or alone.
+  if (at < 0 || names[size_t(at)] == map.deviceName || SDL_JoystickNumButtons(get(at)) > 0) return at;
+  for (int i = 0; i < count(); ++i)
+    if (SDL_JoystickNumButtons(get(i)) > 0 && i != mount(map)) return i;
+  return at;
 }
 
 int Devices::mount(const Map& map) const {
@@ -136,13 +187,28 @@ Uint8 Devices::hat(const Map& map) const {
   return SDL_JoystickGetHat(get(d), map.hat.axis);
 }
 
-void Learner::start(const Devices& devices) {
-  rest_.assign(size_t(devices.count()), {});
-  for (int d = 0; d < devices.count(); ++d)
-    for (int a = 0; a < SDL_JoystickNumAxes(devices.get(d)); ++a) rest_[size_t(d)].push_back(devices.raw(d, a));
+std::vector<float> Learner::positions(const Devices& devices, int device) {
+  std::vector<float> at;
+  for (int a = 0; a < SDL_JoystickNumAxes(devices.get(device)); ++a) at.push_back(devices.raw(device, a));
+  return at;
 }
 
-bool Learner::moved(const Devices& devices, int& device, int& axis, float& delta, const std::vector<std::pair<int, int>>& taken) const {
+void Learner::begin(const Devices& devices) {
+  spoken_.clear();
+  // (A virtual one is where it was put, and moves at once.)
+  for (int d = 0; d < devices.count(); ++d) spoken_.push_back(SDL_JoystickIsVirtual(devices.sdlIndex(d)) == SDL_TRUE);
+  start(devices);
+}
+
+void Learner::start(const Devices& devices) {
+  rest_.clear();
+  for (int d = 0; d < devices.count(); ++d) rest_.push_back(positions(devices, d));
+  spoken_.resize(rest_.size(), false);
+}
+
+bool Learner::moved(const Devices& devices, int& device, int& axis, float& delta, const std::vector<std::pair<int, int>>& taken) {
+  for (int d = 0; d < devices.count() && d < int(rest_.size()); ++d)
+    spoken_[size_t(d)] = spoken(spoken_[size_t(d)], rest_[size_t(d)], positions(devices, d));
   float best = 0.5f;
   bool found = false;
   for (int d = 0; d < devices.count() && d < int(rest_.size()); ++d)

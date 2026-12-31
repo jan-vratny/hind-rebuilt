@@ -33,6 +33,11 @@ struct Map {
   bool invertDoorYaw = false, invertDoorPitch = false;
 };
 
+// Linux: pedals without a button look to udev like an accelerometer, so that SDL leaves them out and
+// the user may not open their event device. Their old joystick device (/dev/input/js*) everybody may
+// read: tells SDL of those. Before SDL_Init; does nothing elsewhere or with SDL_JOYSTICK_DEVICE set.
+void addOverlooked();
+
 Map load(const Config& cfg);
 // Into the configuration's [joystick] keys.
 void save(Config& cfg, const Map& map);
@@ -80,13 +85,16 @@ private:
 // from it, as the control asked for (and which way).
 class Learner {
 public:
-  void start(const Devices& devices);
+  void begin(const Devices& devices);  // the first control: no device has spoken yet (axis_rest.hpp)
+  void start(const Devices& devices);  // each control
   // The axis moved more than half its travel since start, not one of `taken`: true, and which.
-  bool moved(const Devices& devices, int& device, int& axis, float& delta, const std::vector<std::pair<int, int>>& taken) const;
+  bool moved(const Devices& devices, int& device, int& axis, float& delta, const std::vector<std::pair<int, int>>& taken);
   bool hatPressed(const Devices& devices, int& device, int& hat) const;
 
 private:
+  static std::vector<float> positions(const Devices& devices, int device);
   std::vector<std::vector<float>> rest_;
+  std::vector<bool> spoken_;
 };
 
 }  // namespace platform::joy

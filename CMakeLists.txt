@@ -77,6 +77,7 @@ add_executable(hind
   src/render/font.cpp
   src/render/overlay.cpp
   src/render/screenpass.cpp
+  src/render/stereo.cpp
   src/render/gauges.cpp
   src/render/effects.cpp
   src/render/vehicles.cpp
