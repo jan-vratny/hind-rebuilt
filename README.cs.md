@@ -1299,7 +1299,8 @@ Zabrzděný vrtulník na zemi pedály neotočí.
 - **Realistic**: navíc reakční moment rotoru (při přidání výkonu se stáčí doleva, je potřeba
   pravý pedál), posun neutrálu cykliky s rychlostí a turbulence ve visení. Pedály v rychlosti
   vrtulník jen vybočí (kýl ho drží ve směru letu: plný pedál ~50° při 100 km/h, ~10° při
-  200 km/h) a vybočení ho naklání na stranu pedálu; zatáčí se náklonem cykliky.
+  200 km/h) a vybočení ho naklání na stranu pedálu; zatáčí se náklonem cykliky. Při rychlém
+  svislém klesání hrozí vírový prstenec (viz níže).
 
 Ve Stable i Realistic reaguje vrtulník na cykliku jako těžký stroj: rychlost náklonu se rozjede
 asi za půl sekundy, rychlost klopení, kvůli dlouhému trupu pomalejší, asi za sekundu. Plná cyklika
@@ -1310,6 +1311,12 @@ Vzlet ve Stable: klávesou 9 nastavit 90 %. Vrtulník se odlepí kolem 72–78 %
 Ve výšce kolem 20 m nastavit klávesou 8 80 %, což je přibližně visení (doladit Q/A).
 Šipkou vpřed pak sklonit nos a vrtulník zrychlí. Při přistání ubírat výkon tak, aby
 vertikální rychlost u země byla pod 2 m/s.
+
+**Vírový prstenec (jen Realistic).** Když klesáš skoro svisle rychleji než asi 7 m/s a s motory v záběru, rotor
+se propadne do vzduchu, který sám stlačil dolů. Vrtulník se třese, hlásí `VORTEX RING - CYCLIC FORWARD`
+a padá až kolem 20 m/s. Přidat kolektiv nepomůže, naopak. Ven vede cyklika vpřed: nos asi o 15° dolů
+a nabrat přes 50 km/h. Z plného prstence to stojí asi 150 m výšky, na začátku mnohem méně. Proto buď klesej
+pomalu (pod 5 m/s), nebo s dopřednou rychlostí aspoň 60 km/h. Při autorotaci nevzniká.
 
 ## HUD v navigačním režimu
 

@@ -1409,7 +1409,8 @@ pedals steer. The pedals do not turn a braked helicopter on the ground.
   right pedal), the cyclic's neutral shifting with speed and turbulence in the hover. At speed
   the pedals only make the helicopter sideslip (the fin keeps it in the direction of flight:
   full pedal ~50° at 100 km/h, ~10° at 200 km/h) and the sideslip banks it to the side of the
-  pedal; you turn by banking with the cyclic.
+  pedal; you turn by banking with the cyclic. Sinking fast straight down it can get into the
+  vortex ring (see below).
 
 In Stable and Realistic the helicopter answers the cyclic as a heavy machine: the roll rate builds
 up in about half a second, the pitch rate, slower for the long fuselage, in about a second. Full
@@ -1420,6 +1421,13 @@ Takeoff in Stable: set 90 % with the key 9. The helicopter lifts off at about 72
 climbs. At about 20 m set 80 % with the key 8, which is roughly a hover (fine tune with Q/A).
 The forward arrow then lowers the nose and the helicopter speeds up. When landing, reduce power
 so that the vertical speed near the ground is under 2 m/s.
+
+**The vortex ring (Realistic only).** Sinking almost straight down faster than about 7 m/s with the engines
+driving the rotor, it falls into the air it has itself pushed down. The helicopter shakes, says
+`VORTEX RING - CYCLIC FORWARD` and drops at up to some 20 m/s. More collective does not help, it makes it
+worse. The way out is the cyclic forward: the nose some 15° down and over 50 km/h. Out of a full ring that
+costs about 150 m of height, at its start much less. So either sink slowly (under 5 m/s) or keep at least
+60 km/h forward. It does not happen in autorotation.
 
 ## HUD in navigation mode
 

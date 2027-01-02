@@ -268,6 +268,39 @@ static Flare flareOntoShahed(const world::Terrain& terrain, sim::FlightModel mod
   return out;
 }
 
+// Straight down from the hover at 900 m on `low` collective for 12 s, then all of it pulled, or the
+// nose put 15 degrees down at 80 %: the deepest in the vortex ring, the sink at the end of the
+// 12 s and half a minute later, the height lost till it sinks under 3 m/s (-1: never).
+struct Settling {
+  float ring, sink, after, lost;
+};
+static Settling settle(const world::Terrain& terrain, sim::FlightModel model, float low, bool flyOut) {
+  sim::Helicopter h(terrain);
+  h.resetAirborne({0.0f, terrain.groundHeight(0.0f, 0.0f) + 900.0f, 0.0f}, 0.0f, 0.0f);
+  h.model = model;
+  h.infiniteFuel = true;
+  sim::Controls in;
+  in.collective = sim::Helicopter::kHoverCollective;
+  Settling out{0.0f, 0.0f, 0.0f, -1.0f};
+  const float dt = 1.0f / 120.0f;
+  float from = 0.0f;
+  for (float t = 0.0f; t < 42.0f && !h.crashed; t += dt) {
+    const bool leaving = t >= 12.0f;
+    in.collective += std::clamp((!leaving ? low : flyOut ? 0.8f : 1.0f) - in.collective, -0.5f * dt, 0.5f * dt);
+    const float ahead = glm::dot(h.vel, h.forward()), aside = glm::dot(h.vel, h.right());
+    const float pitch = leaving && flyOut ? (out.lost < 0.0f ? -15.0f : 0.0f) : std::clamp(ahead * 1.5f, -8.0f, 8.0f);
+    in.cyclicY = std::clamp((h.pitchDeg() - pitch) * 0.1f + 1.5f * h.omega.x, -1.0f, 1.0f);
+    in.cyclicX = std::clamp(0.05f * (-std::clamp(aside * 1.5f, -8.0f, 8.0f) - h.rollDeg()) + 0.8f * h.omega.z, -1.0f, 1.0f);
+    in.pedal = std::clamp(1.5f * h.omega.y, -1.0f, 1.0f);
+    h.step(in, dt);
+    out.ring = std::max(out.ring, h.vortex);
+    if (!leaving) out.sink = -h.vel.y, from = h.pos.y;
+    else if (out.lost < 0.0f && h.vel.y > -3.0f) out.lost = std::max(from - h.pos.y, 0.0f);
+    out.after = -h.vel.y;
+  }
+  return out;
+}
+
 int main(int argc, char** argv) {
   using sim::FlightModel;
   using sim::Helicopter;
@@ -326,6 +359,18 @@ int main(int argc, char** argv) {
     check(std::fabs(s.stick) < 0.02f, "manual: Stable holds the nose with the stick centred", s.stick);
     check(r.seconds > 10.0f && r.seconds < 14.0f, "manual: Realistic brakes the same (s)", r.seconds);
     check(r.stick > 0.09f && r.stick < 0.15f, "manual: Realistic takes 12 % forward stick at 180 km/h", r.stick);
+  }
+  {
+    // The vortex ring (Realistic): the figures of the manual.
+    const Settling pulled = settle(terrain, FlightModel::Realistic, 0.35f, false), flown = settle(terrain, FlightModel::Realistic, 0.35f, true);
+    check(pulled.ring > 0.9f && pulled.sink > 15.0f, "vortex ring: straight down at 35 % it falls into it (m/s)", pulled.sink);
+    check(pulled.lost < 0.0f && pulled.after > 12.0f, "vortex ring: the lever alone does not stop it (m/s)", pulled.after);
+    check(flown.lost > 50.0f && flown.lost < 250.0f, "vortex ring: the nose down does, in some 150 m (m)", flown.lost);
+    const Settling slow = settle(terrain, FlightModel::Realistic, 0.5f, false);
+    check(slow.ring < 0.1f && slow.lost >= 0.0f, "vortex ring: not at 50 %", slow.ring);
+    const Settling stable = settle(terrain, FlightModel::Stable, 0.35f, false);
+    check(stable.ring == 0.0f && stable.lost >= 0.0f, "vortex ring: none in Stable", stable.ring);
+    check(Helicopter::vortexRing(10.0f, 17.0f, 0.5f, 100.0f) == 0.0f, "vortex ring: none at 60 km/h", 0.0);
   }
   {
     // Autorotation: the figures of the manual and the drill's briefing.

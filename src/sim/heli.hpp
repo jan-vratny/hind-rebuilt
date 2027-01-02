@@ -85,6 +85,9 @@ public:
   static float rotorEfficiency(float inplaneSpeed);
   static float thrustFactor(float collective, float inplaneSpeed, float axialSpeed, float hubAgl,
                             float densityRatio);
+  // How deep in its own wake (0..1) the driven rotor settles: sinking through the air at `sink`
+  // m/s along its axis with little speed in the disc's plane, the blades pitched, clear of the ground.
+  static float vortexRing(float sink, float inplaneSpeed, float collective, float hubAgl);
   static glm::vec3 aeroForceBody(const glm::vec3& vBody, float densityRatio);
   // Collective needed for steady level flight at the given speed (sea level, out of ground effect).
   // Also returns the nose-down pitch angle (rad) in *pitchOut if non-null.
@@ -123,6 +126,7 @@ public:
   float engineRpm = 0.0f, rotorRpm = 0.0f;  // %, both engines alike; rotor droops at high torque
   bool enginesIdle = false;                 // disengaged by the pilot
   bool rotorFree = false;                   // nothing drives the rotor (disengaged, failed, out of fuel)
+  float vortex = 0.0f;                      // Realistic: in the vortex ring (0..1), losing lift and shaking
   float rotorAngle = 0.0f, tailRotorAngle = 0.0f;
   float weightOnWheels = 0.0f;  // 0..1
   std::string message;

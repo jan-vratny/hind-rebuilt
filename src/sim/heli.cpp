@@ -107,6 +107,14 @@ float Helicopter::thrustFactor(float c, float inplane, float axial, float hubAgl
   return std::max(t, 0.0f);
 }
 
+// The air a hovering Mi-24's rotor pushes down goes at some 14 m/s (11 t on 235 m^2): sinking at
+// half of that and more it catches up with it. Past it (over 1.7 times as fast) the air comes up
+// through the disc again; forward speed blows the wake away behind.
+float Helicopter::vortexRing(float sink, float inplane, float c, float hubAgl) {
+  return smoothstep(6.0f, 10.0f, sink) * (1.0f - smoothstep(17.0f, 27.0f, sink)) * (1.0f - smoothstep(8.0f, 15.0f, inplane)) *
+         smoothstep(0.15f, 0.35f, c) * smoothstep(7.0f, 17.0f, hubAgl);
+}
+
 glm::vec3 Helicopter::aeroForceBody(const glm::vec3& vb, float sigma) {
   float rho = kAirDensity * sigma;
   // Equivalent flat-plate areas: side, top, front.
@@ -164,7 +172,7 @@ void Helicopter::resetOnGround(glm::vec2 xz, float headingRad) {
   fuel = kFuelFull;
   engineRpm = 78.0f;
   rotorRpm = 100.0f;
-  rotorSpeed_ = 1.0f, enginesIdle = false, rotorFree = false, spool_ = 1.0f;
+  rotorSpeed_ = 1.0f, enginesIdle = false, rotorFree = false, spool_ = 1.0f, vortex = 0.0f;
   weightOnWheels = 1.0f;
   wasOnGround_ = true;
   novSpeedTarget_ = 0.0f;
@@ -184,7 +192,7 @@ void Helicopter::resetAirborne(glm::vec3 position, float headingRad, float speed
   fuel = kFuelFull;
   engineRpm = 92.0f;
   rotorRpm = 100.0f;
-  rotorSpeed_ = 1.0f, enginesIdle = false, rotorFree = false, spool_ = 1.0f;
+  rotorSpeed_ = 1.0f, enginesIdle = false, rotorFree = false, spool_ = 1.0f, vortex = 0.0f;
   weightOnWheels = 0.0f;
   wasOnGround_ = false;
   novSpeedTarget_ = speed;
@@ -401,6 +409,7 @@ void Helicopter::step(const Controls& in, float dt) {
     // Standing on the wheels the lever must be raised above the middle to lift off; around 50 %
     // the rotor only makes the helicopter light enough to taxi.
     if (wasOnGround_ && vsCmd < 0.4f) thrust = std::min(thrust, 0.7f * weight);
+    vortex = 0.0f;
   } else {
     // Cyclic also tilts the disc a little, giving direct translational control.
     thrustDirB = glm::normalize(glm::vec3(in.cyclicX * 0.06f, 1.0f, -in.cyclicY * 0.06f));
@@ -416,7 +425,17 @@ void Helicopter::step(const Controls& in, float dt) {
     }
     // Thrust goes with the square of the rotor's speed, and a rotor too slow stalls.
     const float rotorLift = rotorSpeed_ * rotorSpeed_ * smoothstep(kRotorStall, kRotorStall + 0.25f, rotorSpeed_);
-    thrust = kRefWeight * thrustFactor(collective, inplane, vb.y, hubAgl, sigma) * rotorLift;
+    float lift = thrustFactor(collective, inplane, vb.y, hubAgl, sigma);
+    // Realistic: the vortex ring. Some seconds to build up, sooner gone; the rotor then carries
+    // only a part of the weight whatever the lever, and less the more it is pulled.
+    const float ring = model == FlightModel::Realistic && !freeRotor && wow <= 0.0f ? vortexRing(-vb.y, inplane, collective, hubAgl) : 0.0f;
+    vortex += (ring - vortex) * (1.0f - std::exp(-dt / (ring > vortex ? 1.5f : 0.7f)));
+    if (vortex > 0.001f) {
+      const float stirred = std::clamp(0.8f - 0.25f * (collective / kHoverCollective - 1.0f), 0.55f, 0.9f) * sigma;
+      lift += (std::min(lift, stirred) - lift) * vortex;
+      if (vortex > 0.15f && message.empty()) setMessage("VORTEX RING - CYCLIC FORWARD", 0.5f);
+    }
+    thrust = kRefWeight * lift * rotorLift;
   }
   if (freeRotor) {
     // The rotor's energy: air coming up through the disc drives it, the blades' pitch (the lever)
@@ -515,6 +534,10 @@ void Helicopter::step(const Controls& in, float dt) {
       accelExtra.x += gust * 0.06f * std::sin(time_ * 1.3f) * std::sin(time_ * 0.37f + 1.0f);
       accelExtra.z += gust * 0.08f * std::sin(time_ * 1.7f + 2.0f) * std::sin(time_ * 0.29f);
       accelExtra.y += gust * 0.04f * std::sin(time_ * 0.9f + 4.0f);
+      // The vortex ring shakes it, and throws it about slowly.
+      accelExtra.x += vortex * (7.0f * std::sin(time_ * 15.0f) + 0.25f * std::sin(time_ * 1.9f + 1.0f));
+      accelExtra.z += vortex * (6.0f * std::sin(time_ * 17.0f + 2.0f) + 0.5f * std::sin(time_ * 2.3f));
+      accelExtra.y += vortex * 0.2f * std::sin(time_ * 1.4f);
     }
   }
   // Fin weathercock stability; tailplane pitch stability only in the realistic model.
